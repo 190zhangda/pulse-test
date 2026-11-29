@@ -64,7 +64,7 @@ constexpr KeyActionInfo kActions[] = {
     {X::CloseTab, "CloseTab", G::Tabs, N::Normal, L"关闭标签页", L"Close tab", D(K(C, 'W')), 0, 0, 0, false},
     {X::NextTab, "NextTab", G::Tabs, N::Normal, L"最近使用的标签", L"Recent tabs", D(K(C, VK_TAB)), 0, 0, 0, true},
     {X::TabNumber, "TabNumber", G::Tabs, N::Range, L"转到第 N 个标签页", L"Go to tab N", D(), C, 1, 9, false},
-    {X::Layout, "Layout", G::Tabs, N::Range, L"分栏布局", L"Pane layout", D(), static_cast<uint8_t>(C | A), 1, 4, false},
+    {X::Layout, "Layout", G::Tabs, N::Range, L"分栏布局", L"Pane layout", D(), A, 1, 4, false},
     {X::ViewMode, "ViewMode", G::Tabs, N::Range, L"视图模式", L"View mode", D(), static_cast<uint8_t>(C | S), 1, 8, false},
     {X::NextPane, "NextPane", G::Tabs, N::Normal, L"切换到下一栏", L"Next pane", D(K(0, VK_F6)), 0, 0, 0, false},
     {X::MarkTarget, "MarkTarget", G::Tabs, N::Normal, L"设为目标栏", L"Mark as target pane", D(K(C | A, 'D')), 0, 0, 0, false},

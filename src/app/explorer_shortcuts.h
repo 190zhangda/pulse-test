@@ -56,7 +56,7 @@ inline ExplorerKeyCommand ExplorerShortcut(UINT key, bool ctrl, bool shift, bool
     if ((ctrl && !shift && !alt && key == L'E') || (!ctrl && !shift && !alt && key == VK_F3))
         return {A::Search};
     if (digit && ctrl && !shift && !alt) return {A::TabNumber, number};
-    if (digit && ctrl && alt && !shift && number < 4) return {A::Layout, number};
+    if (digit && alt && !shift && number < 4) return {A::Layout, number};
     if (digit && ctrl && shift && !alt && number < 8) return {A::ViewMode, number};
     if (alt && !ctrl && !shift) {
         if (digit) return {A::Tag, number};
