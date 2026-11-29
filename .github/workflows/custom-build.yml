@@ -1,0 +1,60 @@
+name: custom-build
+
+# Builds the fork's code (official + custom merged) into an installer.
+# Trigger: push to main (e.g. after Sync fork) or manually from the Actions tab.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        shell: cmd
+        run: cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+            -DPULSE_WITH_SELFTEST=OFF ^
+            -DPULSE_WITH_TEST_HOOKS=OFF ^
+            -DPULSE_WITH_LUMATEXT=ON ^
+            -DPULSE_WIN81_CANDIDATE=OFF ^
+            -DPULSE_RELEASE_SYMBOLS=OFF ^
+            -DPULSE_WITH_IPO=OFF ^
+            -DPULSE_UPDATE_MANIFEST_URL=https://example.invalid/pulse-custom/update-manifest.json ^
+            -DPULSE_UPDATE_PUBLIC_KEY_HEX=047ab7e12639110225de874db1f93639a3bb1d7612d9959aa6ea342303a1714a2e669cd8428cdf87b72c7c32d2d33e892347f38475ed1fbaf1a3aa095b22d2b521
+
+      - name: Build
+        shell: cmd
+        run: cmake --build build --target pulse pulse_launcher pulse_dialog_auto pulse_dialog_auto_control pulse_dialog_launcher pulse_file_dialog_ui_proof_runtime pulse_picker_ui_proof pulse_dialog_bundle_test pulse_explorer_bridge --config Release
+
+      - name: Release payload checks
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File scripts/check_release_payload.ps1 -BuildDir build
+          powershell -NoProfile -File scripts/stage_installer_runtime.ps1 -BuildDir build -RequireStaticRuntime
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Pack installer
+        shell: cmd
+        run: scripts\pack_setup.bat build
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-installer
+          path: dist/PulseSetup*.exe
+          if-no-files-found: error
+          retention-days: 30
