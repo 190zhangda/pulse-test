@@ -49,7 +49,7 @@ constexpr KeyActionInfo kActions[] = {
     {X::PermanentDelete, "PermanentDelete", G::Files, N::Normal, L"永久删除", L"Delete permanently", D(K(S, VK_DELETE), K(C | S, 'D')), 0, 0, 0, false},
     {X::Properties, "Properties", G::Files, N::Normal, L"属性", L"Properties", D(K(A, VK_RETURN)), 0, 0, 0, false},
     {X::ContextMenu, "ContextMenu", G::Files, N::Normal, L"打开右键菜单", L"Open the context menu", D(K(S, VK_F10), K(0, VK_APPS)), 0, 0, 0, false},
-    {X::ToggleTag, "ToggleTag", G::Files, N::Range, L"切换第 N 个常用标签", L"Toggle favorite tag N", D(), A, 1, 9, false},
+    {X::ToggleTag, "ToggleTag", G::Files, N::Range, L"切换第 N 个常用标签", L"Toggle favorite tag N", D(), static_cast<uint8_t>(A | S), 1, 9, false},
     {X::ClearTags, "ClearTags", G::Files, N::Normal, L"清除所有标签", L"Clear all tags", D(K(A, '0')), 0, 0, 0, false},
     {X::TagPanel, "TagPanel", G::Files, N::Normal, L"标签面板", L"Tag panel", D(K(A, 'T')), 0, 0, 0, false},
     {X::SelectAll, "SelectAll", G::Select, N::Normal, L"全选", L"Select all", D(K(C, 'A')), 0, 0, 0, false},
