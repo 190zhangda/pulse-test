@@ -131,7 +131,7 @@ constexpr UINT WM_VFS_UNDO = WM_APP + 149;  // the archive "updated" snack's 撤
 constexpr UINT WM_PLUGIN_THUMBNAILS = WM_APP + 150;
 // FTP: a remote file fetched for preview/open, an ftp write finished, and the
 // duplicate finder's mirror (ftp_ops.h). 145..150 belong to the items above.
-constexpr UINT WM_FTP_CACHE_READY = WM_APP + 151;    // app::FtpCacheResult*
-constexpr UINT WM_FTP_OPS_DONE = WM_APP + 152;       // app::FtpOpResult*
-constexpr UINT WM_FTP_SCAN_DOWNLOAD = WM_APP + 153;  // app::FtpScanDownloadResult*
-constexpr UINT WM_FTP_SCAN_PROGRESS = WM_APP + 154;  // app::FtpScanProgress*
+constexpr UINT WM_FTP_CACHE_READY = WM_APP + 160;    // app::FtpCacheResult*
+constexpr UINT WM_FTP_OPS_DONE = WM_APP + 161;       // app::FtpOpResult*
+constexpr UINT WM_FTP_SCAN_DOWNLOAD = WM_APP + 162;  // app::FtpScanDownloadResult*
+constexpr UINT WM_FTP_SCAN_PROGRESS = WM_APP + 163;  // app::FtpScanProgress*
