@@ -6643,6 +6643,12 @@ enum class StringId : UINT {
     DockSpringDropped = IDS_DOCK_SPRING_DROPPED,
     SettingsSidebarNewTab = IDS_SETTINGS_SIDEBAR_NEW_TAB,
     SettingsSidebarNewTabDesc = IDS_SETTINGS_SIDEBAR_NEW_TAB_DESC,
+    QuickLookDesc = IDS_QUICK_LOOK_DESC,
+    QuickLookSpace = IDS_QUICK_LOOK_SPACE,
+    QuickLookSpaceDesc = IDS_QUICK_LOOK_SPACE_DESC,
+    QuickLookHover = IDS_QUICK_LOOK_HOVER,
+    QuickLookHoverDesc = IDS_QUICK_LOOK_HOVER_DESC,
+    FtpDeleteConfirmFormat = IDS_FTP_DELETE_CONFIRM_FORMAT,
 };
 
 bool IsLanguageId(std::wstring_view id) noexcept;

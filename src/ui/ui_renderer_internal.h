@@ -3187,6 +3187,8 @@ struct SettingsLayout {
     D2D1_RECT_F folders_compat_row{};
     D2D1_RECT_F default_manager_row{};
     D2D1_RECT_F shell_tags_row{};
+    D2D1_RECT_F quick_look_row{};
+    D2D1_RECT_F quick_look_space_row{}, quick_look_hover_row{};
     D2D1_RECT_F change_tracking_row{}, change_days_row{}, change_days[3]{};
     D2D1_RECT_F search_pinyin_row{};
     D2D1_RECT_F search_master_section{}, search_master_row{};

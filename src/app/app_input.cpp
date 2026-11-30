@@ -38,6 +38,7 @@
 #include "window_arrange_ui.h"
 #include "app_updates.h"
 #include "app_internal.h"
+#include "../fs/ftp_url.h"
 #include "button_press_hover.h"
 #include "global_search_controller.h"
 #include "selection_caps.h"
@@ -1653,6 +1654,10 @@ void StartDragOut(AppState& s) {
     if(DeferContentSelection(s,[](AppState& v){if(GetKeyState(VK_LBUTTON)&0x8000) StartDragOut(v);})) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab || !tab->snapshot || IsRecycleTab(tab)) return;
+    // A server row has no local file to hand over: dragging its ftp:// text
+    // would show a drag and deliver nothing every target can refuse. Copy and
+    // paste stages the URLs and downloads them, so point the user at that.
+    if (fs::IsFtpUrl(tab->current_path)) return;
     const app::SelectionCaps caps = app::ComputeSelectionCaps(*tab, &s.places);
     if (!caps.copy && !caps.cut) return;
     const bool device = IsDeviceTab(tab);
@@ -4375,8 +4380,17 @@ static LRESULT DispatchLButtonDown(AppState* s, HWND hwnd, UINT msg, WPARAM wPar
         } else if (hit.region == ui::HitTestResult::SettingsDupBrowse) {
             if (!s->duplicateScan.scanning) {
                 std::wstring path;
-                if (PickFolder(*s, path, l10n::Get(l10n::StringId::DupFolderPlaceholder).c_str(), L"duplicates")) {
-                    s->duplicateScan.folder_path = std::move(path);
+                if (PickFolder(*s, path, l10n::Get(l10n::StringId::DupFolderPlaceholder).c_str(), L"duplicates", {}, true)) {
+                    // An ftp:// folder is scanned through a local mirror; the
+                    // signed-in text stays in memory, the saved path does not
+                    // carry the password.
+                    fs::FtpUrl remote;
+                    if (fs::ParseFtpUrl(path, remote)) {
+                        s->duplicateScan.ftp_credentials = path;
+                        s->duplicateScan.folder_path = fs::FtpCanonicalText(remote);
+                    } else {
+                        s->duplicateScan.folder_path = std::move(path);
+                    }
                     PersistDuplicateScanPrefs(*s);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }

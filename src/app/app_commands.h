@@ -5,7 +5,7 @@
 #include <optional>
 
 namespace pulse::ui { struct ToolbarCustomizeSpec; struct ToolbarPickerTile; struct FluentMenuItem; }
-namespace pulse::app { struct SelectionCaps; struct DriveVerbResult; }
+namespace pulse::app { struct SelectionCaps; struct DriveVerbResult; struct FtpCacheResult; struct FtpOpResult; }
 
 namespace pulse {
 bool EnsureMenu(AppState& s);
@@ -245,7 +245,7 @@ bool PickImageFile(AppState& s, std::wstring& path);
 // entry point last picked, and remembers the new pick for it.
 // A non-empty `initial` opens there instead of the entry point's history.
 bool PickFolder(AppState& s, std::wstring& path, const wchar_t* title, std::wstring_view history_key = {},
-                std::wstring_view initial = {});
+                std::wstring_view initial = {}, bool accept_ftp_url = false);
 // Windows' JSON file dialog; file_name is the save dialog's suggestion.
 bool PickJsonFile(HWND owner, bool save, const wchar_t* file_name, std::wstring& out);
 D2D1_COLOR_F ResolveAccentColor(const app::AppPrefs& prefs, bool dark = false);
@@ -275,6 +275,9 @@ void SyncPinnedPreviewsStarred(AppCore& core, const app::PlacesCatalog& places);
 // Quick Look on `item` (the focused tab's selected row); activate false: the
 // press-and-hold peek, which leaves the focus and the mouse with Pulse.
 void OpenQuickPreview(AppState& s, const ui::QuickPreviewItem& item, bool activate);
+// A remote file finished downloading for a preview command (WM_FTP_CACHE_READY).
+void ApplyFtpCacheReady(AppState& s, const app::FtpCacheResult& result);
+void ApplyFtpOpsDone(AppState& s, const app::FtpOpResult& result);
 // 按住预览 (Settings > 快速预览): a press on a file row arms it; the preview
 // opens if the button is still down after the delay and the pointer stayed
 // within the drag threshold, and closes on release. Space pins it open.

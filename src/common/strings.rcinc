@@ -6633,6 +6633,12 @@ BEGIN
     IDS_SETTINGS_SIDEBAR_NEW_TAB_DESC "收藏、快速访问、磁盘、网络等侧栏项目都新开标签页，已打开的位置直接切换过去"
     IDS_SETTINGS_RECENT_ITEMS "记录最近使用的文件和文件夹"
     IDS_SETTINGS_RECENT_ITEMS_DESC "关闭后不再记录新项目；已有项目会保留，直到手动清除。"
+    IDS_QUICK_LOOK_DESC "在资源管理器或桌面选中文件后按空格即可预览，右键菜单里也有快速预览；Pulse 在后台运行时生效。"
+    IDS_QUICK_LOOK_SPACE "空格预览"
+    IDS_QUICK_LOOK_SPACE_DESC "在资源管理器或桌面上选中项目后按空格即可预览"
+    IDS_QUICK_LOOK_HOVER "悬停预览"
+    IDS_QUICK_LOOK_HOVER_DESC "指针在文件上停留片刻后自动显示预览"
+    IDS_FTP_DELETE_CONFIRM_FORMAT "将从服务器永久删除 %zu 项，无法还原。"
 END
 
 LANGUAGE 0x09, 0x01
@@ -13265,6 +13271,12 @@ BEGIN
     IDS_SETTINGS_SIDEBAR_NEW_TAB_DESC "Starred, Quick access, drives, network and other sidebar items open in a new tab; a location that is already open is switched to"
     IDS_SETTINGS_RECENT_ITEMS "Record recently used files and folders"
     IDS_SETTINGS_RECENT_ITEMS_DESC "Turning this off stops new records; existing items remain until manually cleared."
+    IDS_QUICK_LOOK_DESC "Select a file in File Explorer or on the desktop and press Space to preview it; the right-click menu offers it too. Works while Pulse runs in the background."
+    IDS_QUICK_LOOK_SPACE "Space preview"
+    IDS_QUICK_LOOK_SPACE_DESC "Select an item in File Explorer or on the desktop and press Space to preview it"
+    IDS_QUICK_LOOK_HOVER "Hover preview"
+    IDS_QUICK_LOOK_HOVER_DESC "Rest the pointer on a file for a moment and the preview appears on its own"
+    IDS_FTP_DELETE_CONFIRM_FORMAT "Delete %zu items from the server for good. This can't be undone."
 END
 
 // Traditional Chinese (Taiwan), generated from the Simplified entries above.

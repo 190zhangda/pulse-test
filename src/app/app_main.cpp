@@ -37,6 +37,9 @@ namespace pulse::app { bool RunMediaColumnResizeCapture(); }
 #include "../ui/thumbnail_retry_timer.h"
 #include "drive_eject_ui.h"
 #include "../fs/drive_kind.h"
+#include "ftp_cache.h"
+#include "ftp_ops.h"
+#include "ftp_registry.h"
 #include "app_diagnostics.h"
 #include "app_vfs_ops.h"
 #include "partial_redraw.h"
@@ -284,7 +287,10 @@ bool TestAiBroker() {
 #include "window_switcher_ui.h"
 #include <imm.h>
 #include "duplicate_scan.h"
+#include "../fs/ftp_url.h"
 #include "shell_tag_menu.h"
+#include "quick_look_mode.h"
+#include "quick_look_verb.h"
 #include "shell_tag_com.h"
 #include "shell_tag_audit.h"
 #include "hang_watch.h"
@@ -1221,6 +1227,10 @@ static void HandOffAtExit(AppState& s, HWND hwnd) {
     pulse::app::ai::StopAiService();
     app::hang::SetProbeWindow(nullptr);
     s.ops.Stop();
+    // The FTP fetches stop polling their cancel flag; the clients close.
+    app::FtpOps::Instance().Shutdown();
+    app::FtpCache::Instance().Shutdown();
+    app::FtpRegistry::Instance().DropAll();
     s.core.ops_notify_gate->Close();
     KillTimer(ServiceWindow(s), app::kOpsNotifyTimer);
     s.core.ops_notify_due = 0;
@@ -3029,6 +3039,8 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
             }
             if (pulse::TickSidebarPeek(*s, now)) dirty = true;
             TickShellTagMenu(*s, now);
+            // File Explorer's quick preview verb follows the setting like the tag menu.
+            app::TickQuickLookVerb(s->appPrefs.shell_quick_look, s->appPrefs.persist, now);
             // A hidden tag launch whose window the user opened meanwhile.
             if (!ShellTagHeadlessLaunch()) StartDeferredServices(*s);
             if (s->detailsPreviewFoldStart) {
@@ -3513,6 +3525,34 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
             app::ForEachWindowSharingCore(*s, [&](AppState& window) {
                 ApplyBitLockerUnlock(window, result->root, result->unlocked);
             });
+        return 0;
+    }
+
+    case WM_FTP_CACHE_READY: {
+        std::unique_ptr<app::FtpCacheResult> result(
+            reinterpret_cast<app::FtpCacheResult*>(lParam));
+        if (s && result) ApplyFtpCacheReady(*s, *result);
+        return 0;
+    }
+
+    case WM_FTP_OPS_DONE: {
+        std::unique_ptr<app::FtpOpResult> result(
+            reinterpret_cast<app::FtpOpResult*>(lParam));
+        if (s && result) ApplyFtpOpsDone(*s, *result);
+        return 0;
+    }
+
+    case WM_FTP_SCAN_DOWNLOAD: {
+        std::unique_ptr<app::FtpScanDownloadResult> result(
+            reinterpret_cast<app::FtpScanDownloadResult*>(lParam));
+        if (s && result) ApplyFtpScanDownload(*s, *result);
+        return 0;
+    }
+
+    case WM_FTP_SCAN_PROGRESS: {
+        std::unique_ptr<app::FtpScanProgress> progress(
+            reinterpret_cast<app::FtpScanProgress*>(lParam));
+        if (s && progress) ApplyFtpScanProgress(*s, *progress);
         return 0;
     }
 
@@ -5305,6 +5345,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     if (__argc == 2 && wcscmp(__wargv[1], L"--picker-standby") == 0) {
         l10n::Initialize(hInstance, L"system");
         const int result = app::RunPickerStandbyMode();
+        OleUninitialize();
+        return result;
+    }
+    if (__argc == 3 && wcscmp(__wargv[1], L"--quick-look") == 0) {
+        // Desktop Quick Look: the File Explorer verb opens one preview window
+        // and exits. Runs before the single-instance coordinator so a running
+        // Pulse does not swallow the request.
+        l10n::Initialize(hInstance, L"system");
+        const int result = app::RunQuickLookMode(__wargv[2]);
         OleUninitialize();
         return result;
     }

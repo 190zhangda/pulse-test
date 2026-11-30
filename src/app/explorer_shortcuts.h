@@ -7,10 +7,11 @@
 //   Ctrl+Shift+N         new folder
 //   Ctrl+E, F3           search / filter this folder (same as Ctrl+F)
 //   Ctrl+1..8, Ctrl+9    go to tab N / the last tab
-//   Ctrl+Alt+1..4        split layouts (were Ctrl+1..4)
+//   Alt+1..4             pane layout presets: single, side-by-side, three,
+//                        four-grid (also on the layout menu)
 //   Ctrl+Shift+1..8      view: extra large, large, medium, small icons,
 //                        list, details, tiles, content
-//   Alt+1..9             toggle favorite tag N (was Ctrl+Alt+Shift+1..7)
+//   Alt+Shift+1..9       toggle favorite tag N (was Ctrl+Alt+Shift+1..7, then Alt+1..9)
 //   Alt+0, Alt+T         clear every tag / open the tag panel
 //   Backspace            back (Alt+Up stays "up one level")
 //   Shift+F10, Apps key  context menu
@@ -56,13 +57,15 @@ inline ExplorerKeyCommand ExplorerShortcut(UINT key, bool ctrl, bool shift, bool
     if ((ctrl && !shift && !alt && key == L'E') || (!ctrl && !shift && !alt && key == VK_F3))
         return {A::Search};
     if (digit && ctrl && !shift && !alt) return {A::TabNumber, number};
-    if (digit && alt && !shift && number < 4) return {A::Layout, number};
     if (digit && ctrl && shift && !alt && number < 8) return {A::ViewMode, number};
     if (alt && !ctrl && !shift) {
-        if (digit) return {A::Tag, number};
+        // Alt+1..4 pick the pane layout presets (single, side-by-side, three,
+        // four-grid); Alt+0 clears every tag, Alt+T opens the tag panel.
+        if (number >= 0 && number < 4) return {A::Layout, number};
         if (key == L'0') return {A::ClearTags};
         if (key == L'T') return {A::TagPanel};
     }
+    if (alt && !ctrl && shift && digit) return {A::Tag, number};
     if (key == VK_BACK && !ctrl && !shift && !alt) return {A::Back};
     if ((key == VK_F10 && shift && !ctrl && !alt) || (key == VK_APPS && !ctrl && !alt)) return {A::ContextMenu};
     if (key == VK_F11 && !ctrl && !shift && !alt) return {A::Maximize};

@@ -6653,5 +6653,11 @@
 #define IDS_DOCK_SPRING_DROPPED                                                          8032
 #define IDS_SETTINGS_SIDEBAR_NEW_TAB                                                     8033
 #define IDS_SETTINGS_SIDEBAR_NEW_TAB_DESC                                                8034
+#define IDS_QUICK_LOOK_DESC                                                              8037
+#define IDS_QUICK_LOOK_SPACE                                                             8038
+#define IDS_QUICK_LOOK_SPACE_DESC                                                        8039
+#define IDS_QUICK_LOOK_HOVER                                                             8040
+#define IDS_QUICK_LOOK_HOVER_DESC                                                        8041
+#define IDS_FTP_DELETE_CONFIRM_FORMAT                                                    8042
 
 #endif  // PULSE_STRING_IDS_H

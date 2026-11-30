@@ -11,6 +11,11 @@
 #include "quick_preview_navigation.h"
 #include "tag_color_commands.h"
 #include "picker_appearance.h"
+#include "ftp_cache.h"
+#include "ftp_ops.h"
+#include "ftp_registry.h"
+#include "duplicate_scan.h"
+#include "../fs/ftp_url.h"
 #include "ui_layout.h"
 #include "about_info.h"
 #include "../common/json_utils.h"
@@ -216,10 +221,37 @@ static void CreateDeviceFolder(AppState& s, app::Tab& tab) {
     app::QueueCreateRenameIntent(tab.create_rename_intents, task_id, tab.current_path, tab.view_generation);
 }
 
+// A name the remote folder rows do not use yet: the new-folder name, then " (2)", ...
+static std::wstring UniqueRemoteName(const app::Tab& tab, const std::wstring& stem) {
+    std::wstring name = stem;
+    for (int attempt = 2; attempt < 1000; ++attempt) {
+        bool taken = false;
+        for (size_t index = 0; index < tab.EntryCount(); ++index) {
+            if (_wcsicmp(tab.EntryAt(index).name.c_str(), name.c_str()) == 0) {
+                taken = true;
+                break;
+            }
+        }
+        if (!taken) return name;
+        name = stem + L" (" + std::to_wstring(attempt) + L")";
+    }
+    return name;
+}
+
 void CreateNewItem(AppState& s, bool folder) {
     app::Tab* tab = ActiveTab(s);
     if (folder && IsDeviceTab(tab)) {
         CreateDeviceFolder(s, *tab);
+        return;
+    }
+    if (tab && fs::IsFtpUrl(tab->current_path)) {
+        // A server has no local template to copy, so only a folder is made.
+        if (!folder) return;
+        app::FtpOpRequest request;
+        request.kind = app::FtpOpKind::MakeDirectory;
+        request.folder = tab->current_path;
+        request.new_name = UniqueRemoteName(*tab, l10n::Get(l10n::StringId::NewFolder));
+        app::FtpOps::Instance().Submit(std::move(request), s.hwnd);
         return;
     }
     if (!tab || tab->current_path.empty() || fs::IsVirtualPath(tab->current_path) || tab->net_readonly ||
@@ -246,7 +278,8 @@ void CreateNewItem(AppState& s, bool folder) {
 
 namespace {
 bool CanCreateHere(const app::Tab* tab) {
-    return tab && !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path) && !tab->net_readonly &&
+    return tab && !tab->current_path.empty() && !tab->net_readonly &&
+        (!fs::IsVirtualPath(tab->current_path) || fs::IsFtpUrl(tab->current_path)) &&
         !app::IsUncServerRoot(tab->current_path);  // \\server lists shares, not files
 }
 
@@ -6365,8 +6398,9 @@ bool PickToolbarAppFile(AppState& s, HWND owner, std::wstring& path) {
 }
 
 bool PickFolder(AppState& s, std::wstring& path, const wchar_t* title, std::wstring_view history_key,
-                std::wstring_view initial) {
+                std::wstring_view initial, bool accept_ftp_url) {
     ui::FolderPickerSpec spec = MakePickerSpec(s, ui::PickerMode::Folder);
+    spec.accept_ftp_url = accept_ftp_url;
     spec.title = title ? title : L"";
     // Empty when this entry point has no history: the picker's last folder.
     spec.initial_path = initial.empty() ? std::wstring(s.appPrefs.PickerFolder(history_key))
@@ -6510,7 +6544,14 @@ void ToggleQuickPreview(AppState& s) {
     }
     if(DeferContentSelection(s,[](AppState& v){ToggleQuickPreview(v);},true)) return;
     ui::QuickPreviewItem item;
-    if (SelectedQuickPreviewItem(s, item)) OpenQuickPreview(s, item, true);
+    if (!SelectedQuickPreviewItem(s, item)) return;
+    if (fs::IsFtpUrl(item.path)) {
+        // A remote file: fetch a copy first, the preview opens when it lands
+        // (ApplyFtpCacheReady). The window shows nothing meanwhile.
+        app::FtpCache::Instance().Request(item.path, s.hwnd, true);
+        return;
+    }
+    OpenQuickPreview(s, item, true);
 }
 
 void OpenQuickPreview(AppState& s, const ui::QuickPreviewItem& item, bool activate) {
@@ -6557,6 +6598,77 @@ void OpenQuickPreview(AppState& s, const ui::QuickPreviewItem& item, bool activa
     }
 }
 
+void ApplyFtpCacheReady(AppState& s, const app::FtpCacheResult& result) {
+    if (result.error != 0 || result.local_path.empty()) {
+        // Nothing to open: say why on the folder banner, like an ftp:// listing does.
+        if (app::Tab* tab = ActiveTab(s)) {
+            using I = l10n::StringId;
+            I message = I::DirectoryUnavailable;
+            if (result.error == static_cast<uint8_t>(app::FtpError::Auth))
+                message = I::IfTheServerAsksYouToSignInEnterTheUserNameAndPasswordInTheWi;
+            tab->banner_title = l10n::Get(I::CannotOpen);
+            tab->banner_message = l10n::Get(message);
+            InvalidateRect(s.hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+    if (!result.for_preview) {
+        // Enter or a double click: the copy opens like a local file would. No
+        // shell verb can start an ftp:// path, so the download stands in for it.
+        ShellExecuteW(s.hwnd, L"open", result.local_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    fs::FtpUrl parsed;
+    if (!fs::ParseFtpUrl(result.url, parsed)) return;
+    ui::QuickPreviewItem item;
+    item.path = result.local_path;
+    item.name = fs::FtpLeafName(parsed.path);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (GetFileAttributesExW(result.local_path.c_str(), GetFileExInfoStandard, &data)) {
+        item.attrs = data.dwFileAttributes;
+        item.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        item.modified = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                        data.ftLastWriteTime.dwLowDateTime;
+    }
+    // The copy in the cache is not the user's file: editing it changes nothing
+    // on the server, so the preview offers no write commands.
+    item.read_only = true;
+    OpenQuickPreview(s, item, true);
+}
+
+void ApplyFtpOpsDone(AppState& s, const app::FtpOpResult& result) {
+    // The duplicate finder's delete: when the server lost every file the
+    // request named, drop those rows so the groups stop offering them. A
+    // partial failure leaves the rows alone; the next scan sees the truth.
+    const bool duplicate_delete = !result.sources.empty() &&
+        s.duplicateScan.IsFtpScan() &&
+        _wcsicmp(result.folder.c_str(), s.duplicateScan.ftp_source_root.c_str()) == 0;
+    if (result.error != 0) {
+        using I = l10n::StringId;
+        I message = I::DirectoryUnavailable;
+        if (static_cast<app::FtpError>(result.error) == app::FtpError::Auth)
+            message = I::IfTheServerAsksYouToSignInEnterTheUserNameAndPasswordInTheWi;
+        if (app::Tab* tab = ActiveTab(s)) {
+            tab->banner_title = l10n::Get(I::CannotOpen);
+            tab->banner_message = l10n::Get(message);
+        }
+        pulse::diagnostics::runtime::Event("ftp_op_error", {{"error", static_cast<uint64_t>(result.error)}});
+    } else if (duplicate_delete) {
+        s.duplicateScan.RemoveDeleted(result.sources);
+    }
+    app::Tab* tab = ActiveTab(s);
+    if (tab && _wcsicmp(tab->current_path.c_str(), result.folder.c_str()) == 0) {
+        if (!result.created_name.empty()) {
+            tab->pending_selected_name = result.created_name;
+            tab->pending_selected_names = { result.created_name };
+            tab->pending_ensure_selection_visible = true;
+            tab->pending_selection_revision = tab->selection_revision;
+        }
+        RefreshActiveTab(s, RefreshReason::OperationCompleted);
+    }
+    if (s.hwnd) InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
 void NavigateQuickPreview(AppState& s, int direction, int target_view) {
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
@@ -6588,6 +6700,13 @@ void SyncDetailsPreview(AppState& s) {
         s.quickPreview->visible() || !tab || tab->loading || tab->SelectedCount() != 1 ||
         bounds.right <= bounds.left || bounds.bottom <= bounds.top ||
         !SelectedQuickPreviewItem(s, item)) {
+        s.detailsPreview.Close();
+        s.detailsPreview.SetEmbeddedOcclusion({});
+        return;
+    }
+    if (fs::IsFtpUrl(item.path)) {
+        // A remote file: the panel cannot read it, and a copy is only fetched
+        // when the user asks for the preview.
         s.detailsPreview.Close();
         s.detailsPreview.SetEmbeddedOcclusion({});
         return;
