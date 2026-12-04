@@ -135,3 +135,6 @@ constexpr UINT WM_FTP_CACHE_READY = WM_APP + 160;    // app::FtpCacheResult*
 constexpr UINT WM_FTP_OPS_DONE = WM_APP + 161;       // app::FtpOpResult*
 constexpr UINT WM_FTP_SCAN_DOWNLOAD = WM_APP + 162;  // app::FtpScanDownloadResult*
 constexpr UINT WM_FTP_SCAN_PROGRESS = WM_APP + 163;  // app::FtpScanProgress*
+// network_drive_login.h: the start-up sign-in to the saved network drives finished
+// (lParam owns a std::vector<app::NetworkDriveResult>).
+constexpr UINT WM_NETWORK_DRIVES_DONE = WM_APP + 164;

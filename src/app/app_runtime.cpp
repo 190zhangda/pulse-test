@@ -3075,6 +3075,21 @@ ui::WindowViewModel BuildVm(AppState& s, bool probe_details) {
     vm.settings_shelf_position = s.appPrefs.shelf_summon_pos;
     vm.settings_shelf_auto_hide = s.appPrefs.shelf_auto_hide;
     vm.settings_lan_discovery = s.appPrefs.lan_discovery;
+    {
+        auto& drives = app::NetworkDriveStore::Instance();
+        vm.settings_network_drives_enabled = drives.Enabled();
+        vm.settings_network_drives.clear();
+        for (const auto& entry : drives.Entries()) {
+            ui::WindowViewModel::NetworkDriveViewRow row;
+            row.unc = entry.unc;
+            row.user = entry.user;
+            row.letter = entry.letter;
+            row.auto_connect = entry.auto_connect;
+            row.connected = entry.connected;
+            row.error = entry.last_error;
+            vm.settings_network_drives.push_back(std::move(row));
+        }
+    }
     vm.settings_network_recent = s.appPrefs.network_recent_enabled;
     vm.settings_recent_items_enabled = s.appPrefs.recent_items_enabled;
     vm.settings_hidden_shares = s.appPrefs.show_hidden_shares;

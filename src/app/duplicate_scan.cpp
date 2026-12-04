@@ -1,11 +1,8 @@
 #include "duplicate_scan.h"
 #include "../ops/ops_manager.h"
 #include "../common/path_utils.h"
-#include "../fs/ftp_url.h"
-#include "../common/runtime_log.h"
 
 #include <algorithm>
-#include <cwctype>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -56,44 +53,6 @@ public:
 private:
     std::unordered_set<std::wstring> keys_;
 };
-
-// A name Windows made for a copy: "file (2).md", "file（3）.md",
-// "file - Copy.md", "file 副本.md". A group that keeps one row keeps the
-// original name when there is one, so a cleaned folder stays readable.
-bool CopyName(const std::wstring& name) {
-    // A short parenthesised number anywhere in the name: Explorer inserts it
-    // before ".tar.gz" too. Four digits are usually a year, not a copy number.
-    for (size_t i = 0; i < name.size(); ++i) {
-        const wchar_t open = name[i];
-        if (open != L'(' && open != L'（') continue;
-        const wchar_t close = open == L'(' ? L')' : L'）';
-        size_t end = i + 1;
-        while (end < name.size() && std::iswdigit(name[end])) ++end;
-        if (end > i + 1 && end - (i + 1) <= 3 && end < name.size() && name[end] == close)
-            return true;
-    }
-    const size_t dot = name.find_last_of(L'.');
-    std::wstring stem = dot == std::wstring::npos ? name : name.substr(0, dot);
-    while (!stem.empty() && std::iswspace(stem.back())) stem.pop_back();
-    for (wchar_t& c : stem) c = static_cast<wchar_t>(std::towlower(c));
-    static constexpr const wchar_t* kMarks[] = {L"副本", L"拷贝", L"复制",
-                                                L" - copy", L"- copy", L"_copy", L" copy"};
-    for (const wchar_t* mark : kMarks)
-        if (stem.find(mark) != std::wstring::npos) return true;
-    return false;
-}
-
-// The row a group keeps unless the user picks another: the original name
-// first, then the newest, then the shorter path (stable for hard links, whose
-// timestamps are identical).
-bool BetterKeep(const DuplicateFile& left, const DuplicateFile& right) {
-    const bool left_copy = CopyName(left.name);
-    const bool right_copy = CopyName(right.name);
-    if (left_copy != right_copy) return !left_copy;
-    if (left.modified != right.modified) return left.modified > right.modified;
-    if (left.path.size() != right.path.size()) return left.path.size() < right.path.size();
-    return CompareStringOrdinal(left.path.c_str(), -1, right.path.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-}
 
 } // namespace
 
@@ -154,43 +113,6 @@ void DuplicateScanSession::ResetResults() {
     speed_bytes_ = 0;
 }
 
-void DuplicateScanSession::SetFtpMapping(std::wstring source_root,
-                                         std::wstring credentials,
-                                         std::wstring local_root) {
-    ftp_source_root = std::move(source_root);
-    ftp_credentials = std::move(credentials);
-    ftp_local_root = std::move(local_root);
-}
-
-void DuplicateScanSession::ClearFtpMapping() {
-    ftp_source_root.clear();
-    ftp_credentials.clear();
-    ftp_local_root.clear();
-}
-
-std::wstring DuplicateScanSession::MapLocalToFtp(const std::wstring& raw) const {
-    if (!IsFtpScan() || raw.empty()) return raw;
-    // The local mirror is rooted at ftp_local_root; a hit below it maps to the
-    // same subtree on the server. The scanner reports plain paths, but strip
-    // the extended prefix anyway so a hit is never left looking local. Compare
-    // case-insensitively (Windows paths) and keep the original
-    // ftp_source_root, which carries the user name as it was typed.
-    const std::wstring path = path::StripExtendedPathPrefix(raw);
-    if (path.size() <= ftp_local_root.size()) return raw;
-    if (CompareStringOrdinal(path.c_str(), static_cast<int>(ftp_local_root.size()),
-                             ftp_local_root.c_str(), static_cast<int>(ftp_local_root.size()),
-                             TRUE) != CSTR_EQUAL)
-        return raw;
-    const wchar_t separator = path[ftp_local_root.size()];
-    if (separator != L'\\' && separator != L'/') return raw;
-    std::wstring relative = path.substr(ftp_local_root.size() + 1);
-    std::replace(relative.begin(), relative.end(), L'\\', L'/');
-    fs::FtpUrl base;
-    if (!fs::ParseFtpUrl(ftp_source_root, base)) return raw;
-    base.path = fs::FtpJoinPath(base.path, relative);
-    return fs::FtpCanonicalText(base);
-}
-
 void DuplicateScanSession::UpdateSpeed(const index::ContentSearchProgress& progress) {
     const auto now = std::chrono::steady_clock::now();
     if (speed_tick_.time_since_epoch().count() == 0 || phase != progress.phase) {
@@ -237,14 +159,7 @@ void DuplicateScanSession::AppendHits(const std::vector<index::ContentHit>& hits
     bool changed = false;
     for (const auto& hit : hits) {
         if (hit.group == 0 || invalidated_groups_.contains(hit.group)) continue;
-        std::wstring display_path = MapLocalToFtp(hit.path);
-        if (display_path != hit.path) {
-            // Proves the mirror's local path made it back to the server's own spelling.
-            diagnostics::runtime::TextEvent("ftp_scan_hit", {{"local", hit.path}},
-                                            {{"mapped", 1}});
-        }
-        std::wstring display_name = hit.name.empty() ? display_path : hit.name;
-        DuplicateFile file{std::move(display_path), std::move(display_name),
+        DuplicateFile file{hit.path, hit.name.empty() ? hit.path : hit.name,
                            hit.size, hit.modified};
         const auto visible = group_indices_.find(hit.group);
         if (visible == group_indices_.end()) {
@@ -259,7 +174,11 @@ void DuplicateScanSession::AppendHits(const std::vector<index::ContentHit>& hits
             group.files.push_back(std::move(pending->second));
             group.files.push_back(std::move(file));
             pending_groups_.erase(pending);
-            std::sort(group.files.begin(), group.files.end(), BetterKeep);
+            std::sort(group.files.begin(), group.files.end(),
+                      [](const DuplicateFile& left, const DuplicateFile& right) {
+                          if (left.modified != right.modified) return left.modified > right.modified;
+                          return left.path < right.path;
+                      });
             group_indices_[group.id] = groups.size();
             groups.push_back(std::move(group));
             changed = true;
@@ -267,11 +186,21 @@ void DuplicateScanSession::AppendHits(const std::vector<index::ContentHit>& hits
         }
 
         DuplicateGroup& group = groups[visible->second];
+        const std::wstring kept = group.keep_index < group.files.size()
+            ? group.files[group.keep_index].path : std::wstring{};
         group.files.push_back(std::move(file));
-        std::sort(group.files.begin(), group.files.end(), BetterKeep);
-        // The best row leads until the user picks one after the scan; keep
-        // buttons are disabled while hits are still arriving.
+        std::sort(group.files.begin(), group.files.end(),
+                  [](const DuplicateFile& left, const DuplicateFile& right) {
+                      if (left.modified != right.modified) return left.modified > right.modified;
+                      return left.path < right.path;
+                  });
         group.keep_index = 0;
+        for (size_t index = 0; index < group.files.size(); ++index) {
+            if (SamePath(group.files[index].path, kept)) {
+                group.keep_index = index;
+                break;
+            }
+        }
         changed = true;
     }
     if (changed) ++result_epoch;
@@ -325,17 +254,6 @@ std::vector<std::wstring> DuplicateScanSession::AllFilesToDelete() const {
         paths.insert(paths.end(), extra.begin(), extra.end());
     }
     return paths;
-}
-
-// In an FTP scan the file paths in `groups` were mapped back to ftp:// URLs in
-// AppendHits, so the extras are already what FtpOps Delete expects (canonical
-// URLs, no password). These wrappers keep the deletion branch readable.
-std::vector<std::wstring> DuplicateScanSession::FtpFilesToDelete(size_t group) const {
-    return FilesToDelete(group);
-}
-
-std::vector<std::wstring> DuplicateScanSession::AllFtpFilesToDelete() const {
-    return AllFilesToDelete();
 }
 
 bool DuplicateScanSession::BuildCleanupRequest(ops::OpRequest& request, size_t selected) const {

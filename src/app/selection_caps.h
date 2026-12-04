@@ -10,7 +10,6 @@
 #include "places.h"
 #include "app_network_locations.h"
 #include "../fs/fs_enum.h"
-#include "../fs/ftp_url.h"
 #include <windows.h>
 #include <string>
 #include <string_view>
@@ -26,7 +25,6 @@ enum class SelectionKind : uint8_t {
     NetworkPlaces,  // pulse:networks (pinned and system network locations)
     Recycle,        // Recycle Bin items
     Device,         // a phone's files and storages: Explorer's verbs via the shell host
-    Ftp,            // an ftp:// folder: written through FtpOps, no shell ids
     Vfs,            // inside an archive opened as a folder (pulse:vfs:): copy out; change if writable
 };
 
@@ -88,16 +86,6 @@ inline SelectionCaps ComputeSelectionCaps(const Tab& tab, const PlacesCatalog* p
     if (recycle != RecycleSelection::None) {
         caps.kind = SelectionKind::Recycle;
         caps.del = recycle == RecycleSelection::All;
-        return caps;
-    }
-    if (fs::IsFtpUrl(tab.current_path)) {
-        // Remote rows: the write commands run through FtpOps. Copy stages the
-        // URLs so a paste into a local folder downloads them; a cut would have
-        // to delete first, so it stays out for now.
-        caps.kind = SelectionKind::Ftp;
-        caps.copy = true;
-        caps.del = true;
-        caps.rename = count == 1;
         return caps;
     }
     if (tab.current_path.size() > 10 && _wcsnicmp(tab.current_path.c_str(), L"pulse:vfs:", 10) == 0) {

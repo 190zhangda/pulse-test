@@ -1581,6 +1581,28 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
         toggle(lay.hidden_shares_row,I::NetworkShowHiddenShares,I::SettingsHiddenSharesDesc,L"\xED1A",vm.settings_hidden_shares,42);
         label(lay.network_clear_row,l10n::Get(I::SettingsClearNetwork),l10n::Get(I::SettingsClearNetworkDesc),L"\xE74D",lay.network_clear_button.left-8*scale_);
         button(lay.network_clear_button,l10n::Get(I::Clear),H::SettingsToggle,46);
+        // 网络驱动器: restart-time sign-in for shares that need a password.
+        toggle(lay.network_drive_row,I::SettingsNetworkDrives,I::SettingsNetworkDrivesDesc,L"\xE8CE",
+            vm.settings_network_drives_enabled,48);
+        for(size_t i=0;i<lay.network_drive_cards.size();++i) {
+            const auto& card=lay.network_drive_cards[i];
+            const auto& d=vm.settings_network_drives[i];
+            if(IsHovered(vm,H::SettingsNetworkDriveRow,static_cast<int>(i))) {
+                MakeBrush(dc,theme.fill_hover,brFillHover_);
+                FillRoundedRect(dc,brFillHover_.get(),card.left+2*scale_,card.top+2*scale_,card.right-card.left-4*scale_,card.bottom-card.top-4*scale_,6*scale_);
+            }
+            std::wstring title=d.unc;
+            if(d.letter) title=std::wstring(1,d.letter)+L":  "+title;
+            std::wstring desc=d.user.empty() ? l10n::Get(I::SettingsNetworkDriveSystemUser) : d.user;
+            if(!d.auto_connect) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveManual);
+            else if(d.error!=0) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveFailed);
+            else if(d.connected) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveConnected);
+            label(card,title,desc,L"\xE8CE",lay.network_drive_auto[i].left-12*scale_);
+            fluent::ControlState state{};state.checked=d.auto_connect;state.hovered=IsHovered(vm,H::SettingsNetworkDriveAuto,static_cast<int>(i));
+            painter_.DrawSwitch(lay.network_drive_auto[i],L"",state);
+            button(lay.network_drive_remove[i],L"",H::SettingsNetworkDriveRemove,static_cast<int>(i),false,true,L"\xE711");
+        }
+        label(lay.network_drive_add,l10n::Get(I::SettingsNetworkDriveAdd),l10n::Get(I::SettingsNetworkDriveAddDesc),L"\xE710");
         }
         text(l10n::Get(I::SettingsImmediate),lay.footer,true);
     } else if(!vm.settings_search_enabled) {

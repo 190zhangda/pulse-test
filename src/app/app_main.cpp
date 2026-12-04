@@ -40,6 +40,7 @@ namespace pulse::app { bool RunMediaColumnResizeCapture(); }
 #include "ftp_cache.h"
 #include "ftp_ops.h"
 #include "ftp_registry.h"
+#include "network_drive_login.h"
 #include "app_diagnostics.h"
 #include "app_vfs_ops.h"
 #include "partial_redraw.h"
@@ -1771,6 +1772,9 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
                 s->ctxMenuPrefs.persist = s->isolatedTestPersist;
             }
             s->savedSearches.Load();
+            // 网络驱动器: the shares that need a password come back at every start.
+            app::NetworkDriveStore::Instance().Load(
+                app::GetPulseDataDir() + L"\\network_drives.json");
             SyncSavedSearchSidebar(*s);
             s->places.Load();
             if (!s->isolatedTest || s->isolatedTestPersist)
@@ -1918,6 +1922,9 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
         ApplyAccentFromPrefs(*s, true);
         ApplyAppWindowChrome(*s);
         if (init_core) {
+            // Sign the saved network drives in once the window can take the
+            // result; nothing happens in an isolated test instance.
+            if (!s->isolatedTest && s->hwnd) app::StartNetworkDriveConnect(s->hwnd);
             bool selection_fixture = false;
 #ifdef PULSE_WITH_SELFTEST
             wchar_t fixture_scope[32]{};
@@ -3525,6 +3532,13 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
             app::ForEachWindowSharingCore(*s, [&](AppState& window) {
                 ApplyBitLockerUnlock(window, result->root, result->unlocked);
             });
+        return 0;
+    }
+
+    case WM_NETWORK_DRIVES_DONE: {
+        std::unique_ptr<std::vector<app::NetworkDriveResult>> results(
+            reinterpret_cast<std::vector<app::NetworkDriveResult>*>(lParam));
+        if (s && results) ApplyNetworkDrivesDone(*s, *results);
         return 0;
     }
 

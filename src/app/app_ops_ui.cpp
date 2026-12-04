@@ -33,8 +33,6 @@
 #include "link_resolve.h"
 #include "locked_item_prompt.h"
 #include "selection_caps.h"
-#include "ftp_ops.h"
-#include "../fs/ftp_url.h"
 #include "app_commands.h"
 #include "reopen_closed.h"
 #include "paste_source.h"
@@ -529,37 +527,6 @@ void NoteQueuedTransfers(AppState& s) {
 // Ctrl+C no longer stages.
 void PasteIntoCurrent(AppState& s) {
     app::Tab* tab = ActiveTab(s);
-    if (tab && fs::IsFtpUrl(tab->current_path)) {
-        // Paste into a server: the clipboard's local files go up as one FtpOps
-        // request. Shell-virtual items (a zip's files) and a remote-to-remote
-        // paste are not taken here.
-        ops::ClipboardData files;
-        if (!ops::ReadClipboard(files) || files.paths.empty()) return;
-        app::FtpOpRequest request;
-        request.kind = app::FtpOpKind::Upload;
-        request.folder = tab->current_path;
-        request.sources = files.paths;
-        const bool submitted = app::FtpOps::Instance().Submit(std::move(request), s.hwnd);
-        pulse::diagnostics::runtime::Event("ftp_paste", {{"submitted", submitted ? 1ull : 0ull},
-            {"items", static_cast<uint64_t>(files.paths.size())}});
-        return;
-    }
-    if (tab && !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path) &&
-        !app::IsUncServerRoot(tab->current_path)) {
-        // A server's rows were copied: paste here downloads them.
-        std::vector<std::wstring> remote = app::FtpOps::Instance().Copied();
-        if (!remote.empty()) {
-            app::FtpOpRequest request;
-            request.kind = app::FtpOpKind::Download;
-            request.folder = tab->current_path;
-            request.sources = std::move(remote);
-            const size_t count = request.sources.size();
-            const bool submitted = app::FtpOps::Instance().Submit(std::move(request), s.hwnd);
-            pulse::diagnostics::runtime::Event("ftp_download_paste", {{"submitted", submitted ? 1ull : 0ull},
-                {"items", static_cast<uint64_t>(count)}});
-            return;
-        }
-    }
     if (tab && IsVfsFolder(tab->current_path)) {
         // Inside an archive: the clipboard's files are added to it (7z / zip / tar).
         VfsPasteInto(s, tab->current_path);
@@ -630,38 +597,6 @@ void DeleteSelected(AppState& s, bool permanent) {
     if(DeferContentSelection(s,[=](AppState& v){DeleteSelected(v,permanent);})) return;
     app::Tab* tab = ActiveTab(s);
     if (!tab) return;
-    if (fs::IsFtpUrl(tab->current_path)) {
-        // A server's rows: no Recycle Bin behind them, so Del removes them for
-        // good (a folder's contents first), after the same confirmation.
-        std::vector<std::wstring> targets;
-        std::vector<uint8_t> dirs;
-        if (tab->snapshot) {
-            for (int index : tab->SelectedIndices()) {
-                if (index < 0 || index >= static_cast<int>(tab->EntryCount())) continue;
-                const fs::DirEntry& entry = tab->EntryAt(static_cast<size_t>(index));
-                if (entry.full_path.empty()) continue;
-                targets.push_back(entry.full_path);
-                dirs.push_back(entry.is_dir ? 1 : 0);
-            }
-        }
-        if (targets.empty()) return;
-        ui::ConfirmDialogSpec confirm;
-        confirm.title = l10n::Get(l10n::StringId::PermanentDelete);
-        wchar_t message[256]{};
-        swprintf_s(message, l10n::Get(l10n::StringId::FtpDeleteConfirmFormat).c_str(),
-                   targets.size());
-        confirm.message = message;
-        confirm.confirm_text = l10n::Get(l10n::StringId::PermanentDelete);
-        confirm.danger = true;
-        if (!ui::ShowConfirmDialog(s.hwnd, confirm, s.darkMode, s.accentColor)) return;
-        app::FtpOpRequest request;
-        request.kind = app::FtpOpKind::Delete;
-        request.folder = tab->current_path;
-        request.sources = std::move(targets);
-        request.dirs = std::move(dirs);
-        app::FtpOps::Instance().Submit(std::move(request), s.hwnd);
-        return;
-    }
     if (app::RecycleSelectionOf(*tab) == app::RecycleSelection::Mixed) return;
     if (IsRecycleTab(tab) || app::RecycleSelectionOf(*tab) == app::RecycleSelection::All) {
         std::vector<std::wstring> paths;
@@ -1067,26 +1002,6 @@ void CollectToTray(AppState& s, bool move_intent) {
         return;
     }
     if (!(move_intent ? caps.cut : caps.copy)) return;
-    if (caps.kind == app::SelectionKind::Ftp) {
-        // Remote rows: Pulse keeps their URLs, since the clipboard is about
-        // paths that exist. A paste into a local folder downloads them.
-        std::vector<std::wstring> urls;
-        for (int index : tab->SelectedIndices()) {
-            if (index < 0 || index >= static_cast<int>(tab->EntryCount())) continue;
-            const std::wstring full = tab->EntryAt(static_cast<size_t>(index)).full_path;
-            if (!full.empty()) urls.push_back(full);
-        }
-        if (urls.empty()) return;
-        const size_t count = urls.size();
-        app::FtpOps::Instance().SetCopied(std::move(urls));
-        s.cutPaths.clear();
-        s.trayClipboardBatchId = 0;
-        s.trayClipboardSequence = 0;
-        s.trayClip = {};
-        pulse::diagnostics::runtime::Event("ftp_copy", {{"items", static_cast<uint64_t>(count)}});
-        if (s.hwnd) InvalidateRect(s.hwnd, nullptr, FALSE);
-        return;
-    }
     if (caps.kind == app::SelectionKind::Device) {
         // Phone items: the shell's own data object for them, owned by Pulse
         // (it outlives the shell host), so Pulse, Explorer and the desktop

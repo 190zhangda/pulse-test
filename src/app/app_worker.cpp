@@ -7,11 +7,9 @@
 #include "link_resolve.h"
 #include "cloud_roots.h"
 #include "device_registry.h"
-#include "ftp_registry.h"
 #include "this_pc_devices.h"
 #include "../common/localization.h"
 #include "../fs/fs_enum.h"
-#include "../fs/ftp_url.h"
 #include "../fs/bitlocker_volume.h"
 #include "../fs/bounded_enumeration.h"
 #include "../fs/drive_kind.h"
@@ -303,21 +301,6 @@ WorkResult WorkerPool::Process(const WorkItem& item) {
             res.snapshot = nullptr;
             return res;
         }
-    } else if (fs::IsFtpUrl(item.path)) {
-        // An ftp:// folder: listed over the control connection on this thread.
-        const FtpError error = FtpRegistry::Instance().ListFolder(
-            item.path, *entries, [&] { return cancelled(); });
-        if (error == FtpError::Cancelled) {
-            res.cancelled = true;
-            return res;
-        }
-        if (error != FtpError::None) {
-            res.cancelled = cancelled();
-            res.error = !res.cancelled;
-            res.ftp_error = static_cast<uint8_t>(error);
-            res.snapshot = nullptr;
-            return res;
-        }
     } else if (fs::IsRecycleViewPath(item.path)) {
         try {
             fs::EnumerateRecycleBin(*entries, &res.recycle_info);
@@ -459,8 +442,7 @@ WorkResult WorkerPool::Process(const WorkItem& item) {
 
     // Read link destinations on this worker before display (including .lnk targets).
     // Not on virtual locations: reading a .lnk there means copying/not an OS path.
-    if (!fs::IsVirtualPath(item.path) && !fs::IsFtpUrl(item.path) && !fs::IsRecycleViewPath(item.path) &&
-        !fs::IsDevicePath(item.path)) {
+    if (!fs::IsVirtualPath(item.path) && !fs::IsRecycleViewPath(item.path) && !fs::IsDevicePath(item.path)) {
         ResolveLinksInPlace(item.path, *entries, [&] {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = current_gen_.find(item.request_key);
@@ -513,8 +495,7 @@ WorkResult WorkerPool::Process(const WorkItem& item) {
 
     pulse::app::startup_trace::Mark("worker_sorted");
     res.snapshot = std::move(entries);
-    // An ftp:// folder has no Win32 identity to query.
-    if ((item.load_paths || fs::IsRecycleViewPath(item.path)) && !fs::IsFtpUrl(item.path))
+    if (item.load_paths || fs::IsRecycleViewPath(item.path))
         fs::QueryDirectoryIdentity(item.path, res.identity);
 
     // Timing output for large directories (visible in a debugger or ETW).

@@ -5,7 +5,8 @@
 #include <optional>
 
 namespace pulse::ui { struct ToolbarCustomizeSpec; struct ToolbarPickerTile; struct FluentMenuItem; }
-namespace pulse::app { struct SelectionCaps; struct DriveVerbResult; struct FtpCacheResult; struct FtpOpResult; }
+namespace pulse::app { struct SelectionCaps; struct DriveVerbResult; struct FtpCacheResult; struct FtpOpResult;
+                       struct NetworkDriveResult; }
 
 namespace pulse {
 bool EnsureMenu(AppState& s);
@@ -301,6 +302,9 @@ void ApplySettingsEffects(AppState& s, app::SettingsEffect effects);
 app::SettingsTaskCompletion SettingsCompletion(HWND hwnd);
 void SetThemeMode(AppState& s, int mode);
 bool HandleSettingsControl(AppState& s, const ui::HitTestResult& hit);
+// WM_NETWORK_DRIVES_DONE: the start-up sign-in to the saved network drives
+// finished (network_drive_login.h); the list owns the results.
+void ApplyNetworkDrivesDone(AppState& s, const std::vector<app::NetworkDriveResult>& results);
 // 系统右键菜单 live preview drag (settings_ui.cpp): true when it handled the message.
 bool SysCtxPreviewDragMove(AppState& s, int x, int y, WPARAM buttons);
 bool SysCtxPreviewDragEnd(AppState& s, int x, int y);

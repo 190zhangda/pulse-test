@@ -6659,5 +6659,24 @@
 #define IDS_QUICK_LOOK_HOVER                                                             8040
 #define IDS_QUICK_LOOK_HOVER_DESC                                                        8041
 #define IDS_FTP_DELETE_CONFIRM_FORMAT                                                    8042
+#define IDS_SETTINGS_NETWORK_DRIVES                                                      8043
+#define IDS_SETTINGS_NETWORK_DRIVES_DESC                                                 8044
+#define IDS_SETTINGS_NETWORK_DRIVE_ADDRESS                                               8045
+#define IDS_SETTINGS_NETWORK_DRIVE_ADDRESS_INVALID                                       8046
+#define IDS_SETTINGS_NETWORK_DRIVE_USER                                                  8047
+#define IDS_SETTINGS_NETWORK_DRIVE_SYSTEM_USER                                           8048
+#define IDS_SETTINGS_NETWORK_DRIVE_PASSWORD                                              8049
+#define IDS_SETTINGS_NETWORK_DRIVE_PASSWORD_PROMPT                                       8050
+#define IDS_SETTINGS_NETWORK_DRIVE_PASSWORD_SAVED                                        8051
+#define IDS_SETTINGS_NETWORK_DRIVE_AUTO_CONNECT                                          8052
+#define IDS_SETTINGS_NETWORK_DRIVE_MANUAL                                                8053
+#define IDS_SETTINGS_NETWORK_DRIVE_CONNECTED                                             8054
+#define IDS_SETTINGS_NETWORK_DRIVE_FAILED                                                8055
+#define IDS_SETTINGS_NETWORK_DRIVE_ADD                                                   8056
+#define IDS_SETTINGS_NETWORK_DRIVE_ADD_DESC                                              8057
+#define IDS_SETTINGS_NETWORK_DRIVE_EDIT                                                  8058
+#define IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC                                             8059
+#define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE                                          8060
+#define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC                                           8061
 
 #endif  // PULSE_STRING_IDS_H

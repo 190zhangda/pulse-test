@@ -23,7 +23,6 @@
 #include "../common/text_format.h"
 #include "../fs/drive_label.h"
 #include "../fs/drive_kind.h"
-#include "../fs/ftp_url.h"
 #include "../fs/bitlocker_volume.h"
 #include "../ui/drive_capacity.h"
 #include "../ops/clipboard.h"
@@ -971,15 +970,6 @@ std::wstring TabTitle(const std::wstring& path) {
         if (kind == L"search") return l10n::Get(l10n::StringId::Search);
         if (kind == L"tag") return rest.empty() ? l10n::Get(l10n::StringId::Tag) : rest;
         if (kind == L"tags") return l10n::Get(l10n::StringId::Tag);
-    }
-    if (fs::IsFtpUrl(path)) {
-        // ftp://host/dir/file: the last path segment, or the host at the root.
-        fs::FtpUrl url;
-        if (fs::ParseFtpUrl(path, url)) {
-            const std::wstring leaf = fs::FtpLeafName(url.path);
-            if (!leaf.empty()) return leaf;
-            return url.host;
-        }
     }
     // 别名: tabs, the sidebar and window lists show the folder's alias.
     if (std::wstring alias = AliasStore::Instance().Shown(path); !alias.empty()) return alias;
@@ -2911,18 +2901,14 @@ void FillPaneViewModelBody(ui::PaneViewModel& out, const Pane& pane, const Place
     out.can_go_forward = tab->CanGoForward();
     std::wstring virtual_kind;
     ParsePulsePath(tab->current_path, &virtual_kind, nullptr);
-    fs::FtpUrl ftp_folder;  // an ftp:// tab: a listing with its own write path
-    const bool is_ftp = fs::ParseFtpUrl(tab->current_path, ftp_folder);
     out.can_go_up = virtual_kind == L"recycle" || virtual_kind == L"device"
         ? true
         : (virtual_kind == L"vfs"
             ? (extensions::vfs::ParentVfsPath(tab->current_path).has_value() || tab->CanGoBack())
-            : (fs::IsVirtualPath(tab->current_path)
-                   ? (is_ftp ? fs::FtpParentPath(ftp_folder.path) != ftp_folder.path : tab->CanGoBack())
-                   : !tab->current_path.empty()));
+            : (fs::IsVirtualPath(tab->current_path) ? tab->CanGoBack() : !tab->current_path.empty()));
     out.is_file_system = !tab->current_path.empty() && !fs::IsVirtualPath(tab->current_path);
     out.cloud_status_column = out.is_file_system && IsUnderCloudFilesRoot(tab->current_path);
-    out.can_create = (out.is_file_system || is_ftp) && !tab->net_readonly && !IsUncServerRoot(tab->current_path);
+    out.can_create = out.is_file_system && !tab->net_readonly && !IsUncServerRoot(tab->current_path);
     out.can_create_folder = out.can_create;  // the app adds a writable phone folder
     // The network page and a server's share list: 连接服务器 takes 新建's slot.
     out.connect_server = tab->current_path == L"pulse:networks" || IsUncServerRoot(tab->current_path);

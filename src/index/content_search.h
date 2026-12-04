@@ -31,9 +31,6 @@ struct ContentSearchRequest {
     std::vector<std::wstring> candidate_paths;
     bool indexed = true;
     bool allow_uncovered_root = false;
-    // Settings > Duplicate files cleans folders: two names that are hard links
-    // of one file still leave two rows, so the extra name can be removed.
-    bool include_hardlink_names = false;
     bool task_scan = false; // Interactive query also examines uncached files.
     ContentResultSort sort = ContentResultSort::Index;
     bool sort_desc = false;

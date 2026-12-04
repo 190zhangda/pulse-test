@@ -18,6 +18,8 @@
 #include "shortcut_page.h"
 #include "content_scope_mode.h"
 #include "content_pack_ui.h"
+#include "network_drive_login.h"
+#include "network_drive_ui.h"
 #include "ai_pack_ui.h"
 #include "ai_settings_ui.h"
 #include "download_source_probe.h"
@@ -510,6 +512,48 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
     // 设置 › 界面布局 toggles (300 + LayoutPanelToggle, 308 按钮文字).
     if(hit.region==H::SettingsToggle && hit.index>=300 && hit.index<313) {HandleUiLayoutSetting(s,hit.index);return true;}
     switch(hit.region) {
+    // 网络驱动器 (network_drive_login.h, network_drive_ui.h): the master switch,
+    // one row per saved share, its auto switch, its removal and the plus row.
+    case H::SettingsNetworkDriveToggle: {
+        auto& store = app::NetworkDriveStore::Instance();
+        store.SetEnabled(!store.Enabled());
+        if (store.Enabled()) StartNetworkDriveConnect(s.hwnd);
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return true;
+    }
+    case H::SettingsNetworkDriveRow:
+        ShowNetworkDriveEditor(s, static_cast<size_t>(hit.index));
+        return true;
+    case H::SettingsNetworkDriveAdd:
+        ShowNetworkDriveEditor(s, SIZE_MAX);
+        return true;
+    case H::SettingsNetworkDriveAuto: {
+        auto& store = app::NetworkDriveStore::Instance();
+        const auto entries = store.Entries();
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < entries.size()) {
+            app::NetworkDriveEntry entry = entries[static_cast<size_t>(hit.index)];
+            entry.auto_connect = !entry.auto_connect;
+            store.Upsert(static_cast<size_t>(hit.index), entry, store.PasswordFor(entry.unc));
+            store.Save();
+            InvalidateRect(s.hwnd, nullptr, FALSE);
+        }
+        return true;
+    }
+    case H::SettingsNetworkDriveRemove: {
+        auto& store = app::NetworkDriveStore::Instance();
+        const auto entries = store.Entries();
+        if (hit.index < 0 || static_cast<size_t>(hit.index) >= entries.size()) return true;
+        ui::ConfirmDialogSpec confirm;
+        confirm.title = l10n::Get(I::SettingsNetworkDriveRemoveTitle);
+        confirm.message = entries[static_cast<size_t>(hit.index)].unc;
+        confirm.note = l10n::Get(I::SettingsNetworkDriveRemoveDesc);
+        confirm.confirm_text = l10n::Get(I::Remove);
+        confirm.danger = true;
+        if (ui::ShowConfirmDialog(s.hwnd, confirm, s.darkMode, s.accentColor))
+            store.Remove(static_cast<size_t>(hit.index));
+        InvalidateRect(s.hwnd, nullptr, FALSE);
+        return true;
+    }
     case H::SettingsUiLayout: HandleUiLayoutSetting(s,hit.index);break;
     case H::SettingsUiSidebar: HandleUiLayoutSetting(s,10+hit.index);break;
     case H::SettingsUiCommands: HandleUiLayoutSetting(s,13+hit.index);break;

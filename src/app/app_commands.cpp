@@ -16,6 +16,7 @@
 #include "ftp_registry.h"
 #include "duplicate_scan.h"
 #include "../fs/ftp_url.h"
+#include "network_drive_login.h"
 #include "ui_layout.h"
 #include "about_info.h"
 #include "../common/json_utils.h"
@@ -6595,6 +6596,20 @@ void OpenQuickPreview(AppState& s, const ui::QuickPreviewItem& item, bool activa
         s.quickPreview->Show(shown, s.darkMode, effect, s.safeMode, zoom_from, activate,
                              occupied.empty() ? nullptr : &occupied);
         s.quickPreviewSelection.Reset(item.path);
+    }
+}
+
+void ApplyNetworkDrivesDone(AppState& s, const std::vector<app::NetworkDriveResult>& results) {
+    // The store already recorded them; refresh what shows the state (the
+    // settings rows and This PC's drive list) and say so when one failed.
+    bool failed = false;
+    for (const auto& result : results) failed = failed || result.error != NO_ERROR;
+    if (s.hwnd) InvalidateRect(s.hwnd, nullptr, FALSE);
+    RefreshPath(s, L"", RefreshReason::Explicit);
+    RequestSidebarRefresh(s);
+    if (failed) {
+        diagnostics::runtime::Event("network_drive_connect_failed",
+            {{"count", static_cast<uint64_t>(results.size())}});
     }
 }
 

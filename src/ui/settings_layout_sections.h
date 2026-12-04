@@ -808,6 +808,20 @@ float LayoutSettingsGeneral(SettingsLayout& l, const WindowViewModel& vm, float 
         l.hidden_shares_row=row(64);
         l.network_clear_row=row(64);
         {
+            // 网络驱动器: the switch, one row per saved share, then 添加.
+            l.network_drive_cards.clear();
+            l.network_drive_auto.clear();
+            l.network_drive_remove.clear();
+            l.network_drive_row=row(64);
+            for(size_t i=0;i<vm.settings_network_drives.size();++i) {
+                const auto card=row(64);
+                l.network_drive_cards.push_back(card);
+                l.network_drive_auto.push_back(D2D1::RectF(card.right-100*scale,card.top+16*scale,card.right-64*scale,card.top+48*scale));
+                l.network_drive_remove.push_back(D2D1::RectF(card.right-52*scale,card.top+16*scale,card.right-16*scale,card.top+48*scale));
+            }
+            l.network_drive_add=row(64);
+        }
+        {
             const float bw=button_w(I::Clear,72);
             l.network_clear_button=D2D1::RectF(l.network_clear_row.right-16*scale-bw,l.network_clear_row.top+16*scale,
                                                l.network_clear_row.right-16*scale,l.network_clear_row.top+48*scale);

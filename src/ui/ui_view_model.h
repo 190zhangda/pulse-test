@@ -1605,6 +1605,18 @@ struct WindowViewModel {
     bool settings_shelf_auto_hide = true;
     // 文件操作 → 网络位置 (AppPrefs lan_discovery ...).
     bool settings_lan_discovery = true;
+    // 网络驱动器 (network_drive_login.h): the master switch and one view row per
+    // saved share, so the page can list them without touching the store file.
+    bool settings_network_drives_enabled = true;
+    struct NetworkDriveViewRow {
+        std::wstring unc;
+        std::wstring user;
+        wchar_t letter = 0;
+        bool auto_connect = true;
+        bool connected = false;
+        DWORD error = 0;
+    };
+    std::vector<NetworkDriveViewRow> settings_network_drives;
     bool settings_network_recent = true;
     bool settings_recent_items_enabled = true;
     bool settings_hidden_shares = false;
@@ -1927,6 +1939,12 @@ struct HitTestResult {
         SettingsHomeFolder,
         SettingsLanCache,  // 发现结果保留: 0 10 min, 1 1 h, 2 this session
         SettingsThumbCache,
+    SettingsNetworkDriveToggle,  // 网络驱动器: master switch
+    SettingsNetworkDriveRow,     // index = row: edit it
+    SettingsNetworkDriveAuto,    // index = row: its auto switch
+    SettingsNetworkDriveRemove,  // index = row: its removal
+    SettingsNetworkDriveAdd,     // the plus row
+    SettingsNetworkDriveConnect, // 立即连接
         SettingsTextRender,
         SettingsUiFontSize,
         SettingsTrayIcon,

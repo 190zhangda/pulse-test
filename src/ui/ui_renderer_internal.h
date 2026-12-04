@@ -3103,6 +3103,11 @@ struct SettingsLayout {
     D2D1_RECT_F mtime_palette_card{}, mtime_palette_row[6]{};
     D2D1_RECT_F mtime_toggle_row[5]{};   // fade, bold, folders, other views, flash
     D2D1_RECT_F sync_row[2]{};           // OneDrive, SVN
+    // 网络驱动器: the master row, then one card per saved share (address, user,
+    // its auto switch and its remove button) and the plus row.
+    D2D1_RECT_F network_drive_row{};
+    std::vector<D2D1_RECT_F> network_drive_cards, network_drive_auto, network_drive_remove;
+    D2D1_RECT_F network_drive_add{};
     // 鼠标与选择: open mode; name band and hover selection while single-click; check boxes.
     D2D1_RECT_F click_open_card{}, click_open_row[2]{};
     D2D1_RECT_F double_click_interval_card{}, double_click_interval_choice{};

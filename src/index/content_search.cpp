@@ -466,21 +466,11 @@ bool RunDuplicateSearch(const ContentSearchRequest& request,
             }
             for (auto& [digest, matches] : exact) {
                 if (matches.size() < 2) continue;
-                // Normally one physical file (volume + FileId) is one identity:
-                // hard links are the same bytes and deleting one frees nothing.
-                // A folder cleanup asked for every name, though, so it can leave
-                // one name per copy; collapse only repeated paths there.
                 std::set<std::wstring> identities;
                 std::vector<Candidate*> unique;
-                if (request.include_hardlink_names) {
-                    std::set<std::wstring> paths;
-                    for (Candidate* match : matches)
-                        if (paths.insert(match->path).second) unique.push_back(match);
-                } else {
-                    for (Candidate* match : matches) {
-                        EnsureFileId(*match);
-                        if (identities.insert(FileIdentity(*match)).second) unique.push_back(match);
-                    }
+                for (Candidate* match : matches) {
+                    EnsureFileId(*match);
+                    if (identities.insert(FileIdentity(*match)).second) unique.push_back(match);
                 }
                 if (unique.size() < 2) continue;
                 for (const Candidate* match : unique) {

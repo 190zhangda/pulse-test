@@ -744,6 +744,25 @@ HitTestResult MainRenderer::HitTest(const WindowViewModel& vm, const D2D1_RECT_F
                 if (ContainsPt(lay.network_clear_button, x, y)) {
                     r.region = HitTestResult::SettingsToggle; r.index = 46; return r;
                 }
+                // 网络驱动器: the switch, each saved share (its row, its auto
+                // switch, its ×), then the plus row.
+                if (ContainsPt(lay.network_drive_row, x, y)) {
+                    r.region = HitTestResult::SettingsNetworkDriveToggle; return r;
+                }
+                for (size_t i = 0; i < lay.network_drive_cards.size(); ++i) {
+                    if (ContainsPt(lay.network_drive_remove[i], x, y)) {
+                        r.region = HitTestResult::SettingsNetworkDriveRemove; r.index = static_cast<int>(i); return r;
+                    }
+                    if (ContainsPt(lay.network_drive_auto[i], x, y)) {
+                        r.region = HitTestResult::SettingsNetworkDriveAuto; r.index = static_cast<int>(i); return r;
+                    }
+                    if (ContainsPt(lay.network_drive_cards[i], x, y)) {
+                        r.region = HitTestResult::SettingsNetworkDriveRow; r.index = static_cast<int>(i); return r;
+                    }
+                }
+                if (ContainsPt(lay.network_drive_add, x, y)) {
+                    r.region = HitTestResult::SettingsNetworkDriveAdd; return r;
+                }
                 if (vm.settings_launch_on_startup && ContainsPt(lay.start_in_tray_row, x, y)) {
                     r.region = HitTestResult::SettingsToggle; r.index = 27; return r;
                 }

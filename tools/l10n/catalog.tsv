@@ -6666,3 +6666,22 @@ QuickLookSpaceDesc	IDS_QUICK_LOOK_SPACE_DESC	8039	在资源管理器或桌面上
 QuickLookHover	IDS_QUICK_LOOK_HOVER	8040	悬停预览	Hover preview	懸停預覽
 QuickLookHoverDesc	IDS_QUICK_LOOK_HOVER_DESC	8041	指针在文件上停留片刻后自动显示预览	Rest the pointer on a file for a moment and the preview appears on its own	指標在檔案上停留片刻後自動顯示預覽
 FtpDeleteConfirmFormat	IDS_FTP_DELETE_CONFIRM_FORMAT	8042	将从服务器永久删除 %zu 项，无法还原。	Delete %zu items from the server for good. This can't be undone.	將從伺服器永久刪除 %zu 項，無法還原。
+SettingsNetworkDrives	IDS_SETTINGS_NETWORK_DRIVES	8043	网络驱动器	Network drives	網路磁碟機
+SettingsNetworkDrivesDesc	IDS_SETTINGS_NETWORK_DRIVES_DESC	8044	重启后自动用保存的凭证登录映射的网络驱动器；密码存放在 Windows 凭据管理器里。	Sign the saved mapped drives in again after every restart. Passwords go to Windows Credential Manager, not to Pulse's files.	重新啟動後自動用儲存的認証登入對應的網路磁碟機；密碼存放在 Windows 認証管理員裡。
+SettingsNetworkDriveAddress	IDS_SETTINGS_NETWORK_DRIVE_ADDRESS	8045	网络地址	Network address	網路位址
+SettingsNetworkDriveAddressInvalid	IDS_SETTINGS_NETWORK_DRIVE_ADDRESS_INVALID	8046	请填写 \\\\服务器\\共享名	Enter \\server\share	請填寫 \\\\伺服器\\共用名稱
+SettingsNetworkDriveUser	IDS_SETTINGS_NETWORK_DRIVE_USER	8047	用户名（留空使用当前 Windows 账户）	User name (empty: the current Windows account)	使用者名稱（留空使用目前 Windows 帳戶）
+SettingsNetworkDriveSystemUser	IDS_SETTINGS_NETWORK_DRIVE_SYSTEM_USER	8048	当前 Windows 账户	Current Windows account	目前 Windows 帳戶
+SettingsNetworkDrivePassword	IDS_SETTINGS_NETWORK_DRIVE_PASSWORD	8049	密码	Password	密碼
+SettingsNetworkDrivePasswordPrompt	IDS_SETTINGS_NETWORK_DRIVE_PASSWORD_PROMPT	8050	留空表示使用当前账户的登录凭证	Empty: use the current account's saved credentials	留空表示使用目前帳戶的登入認証
+SettingsNetworkDrivePasswordSaved	IDS_SETTINGS_NETWORK_DRIVE_PASSWORD_SAVED	8051	已保存密码，留空则保持不变	A password is saved; leave empty to keep it	已儲存密碼，留空則保持不變
+SettingsNetworkDriveAutoConnect	IDS_SETTINGS_NETWORK_DRIVE_AUTO_CONNECT	8052	启动时自动连接	Connect at start	啟動時自動連線
+SettingsNetworkDriveManual	IDS_SETTINGS_NETWORK_DRIVE_MANUAL	8053	手动连接	Manual	手動連線
+SettingsNetworkDriveConnected	IDS_SETTINGS_NETWORK_DRIVE_CONNECTED	8054	已连接	Connected	已連線
+SettingsNetworkDriveFailed	IDS_SETTINGS_NETWORK_DRIVE_FAILED	8055	连接失败	Not connected	連線失敗
+SettingsNetworkDriveAdd	IDS_SETTINGS_NETWORK_DRIVE_ADD	8056	添加网络驱动器	Add a network drive	新增網路磁碟機
+SettingsNetworkDriveAddDesc	IDS_SETTINGS_NETWORK_DRIVE_ADD_DESC	8057	填写网络地址和凭证；点加号可以添加多个。	Enter the address and its credentials. The plus row adds as many as you need.	填寫網路位址和認証；點加號可以新增多個。
+SettingsNetworkDriveEdit	IDS_SETTINGS_NETWORK_DRIVE_EDIT	8058	编辑网络驱动器	Edit the network drive	編輯網路磁碟機
+SettingsNetworkDriveEditDesc	IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC	8059	修改地址、用户名或密码；密码留空则保持原样。	Change the address, the user name or the password; an empty password box keeps the saved one.	修改位址、使用者名稱或密碼；密碼留空則保持原樣。
+SettingsNetworkDriveRemoveTitle	IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE	8060	移除这个网络驱动器？	Remove this network drive?	移除這個網路磁碟機？
+SettingsNetworkDriveRemoveDesc	IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC	8061	会删除保存的凭证，下次启动不再登录；已连接的驱动器保留到重启。	Its saved credentials go too, so it is not signed in at the next start. A drive connected now stays until this session ends.	會刪除儲存的認証，下次啟動不再登入；已連線的磁碟機保留到重新啟動。
