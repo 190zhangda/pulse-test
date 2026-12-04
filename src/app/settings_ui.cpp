@@ -517,7 +517,7 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
     case H::SettingsNetworkDriveToggle: {
         auto& store = app::NetworkDriveStore::Instance();
         store.SetEnabled(!store.Enabled());
-        if (store.Enabled()) StartNetworkDriveConnect(s.hwnd);
+        if (store.Enabled()) app::StartNetworkDriveConnect(s.hwnd);
         InvalidateRect(s.hwnd, nullptr, FALSE);
         return true;
     }

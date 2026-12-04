@@ -51,7 +51,7 @@ bool ShowDriveForm(AppState& s, size_t index) {
     address.type = extensions::UiNodeType::TextInput;
     address.state = "unc";
     address.text = Utf8(l10n::Get(I::SettingsNetworkDriveAddress));
-    address.placeholder = L"\\\\server\\share";
+    address.placeholder = Utf8(L"\\\\server\\share");
     address.validation = extensions::UiValidation{true, 5, 260,
         Utf8(l10n::Get(I::SettingsNetworkDriveAddressInvalid))};
     tree.root.children.push_back(std::move(address));
@@ -111,7 +111,7 @@ bool ShowDriveForm(AppState& s, size_t index) {
             : typed_password;
         app::NetworkDriveStore::Instance().Upsert(index, entry, password);
         app::NetworkDriveStore::Instance().Save();
-        StartNetworkDriveConnect(owner);  // sign it in now; the row then says how it went
+        app::StartNetworkDriveConnect(owner);  // sign it in now; the row then says how it went
         InvalidateRect(owner, nullptr, FALSE);
     };
     if (dialog->Show(owner, std::move(spec), s.darkMode, s.accentColor)) return true;
