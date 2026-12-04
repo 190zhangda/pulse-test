@@ -32,6 +32,9 @@
 #include "dup_finder.h"
 #include "../fs/bitlocker_volume.h"
 #include "../fs/device_path.h"
+#include "../fs/ftp_url.h"
+#include "ftp_cache.h"
+#include "ftp_registry.h"
 #include "../fs/drive_kind.h"
 #include "../fs/device_source.h"
 #include "../fs/wsl_path.h"
@@ -1287,6 +1290,20 @@ void LoadVirtualView(AppState& s, app::Tab& tab, const std::wstring& path, PathL
     tab.tag_locations.clear();
     SyncVisibleWatches(s);
 
+    fs::FtpUrl ftp;
+    if (fs::ParseFtpUrl(path, ftp)) {
+        // An ftp:// folder: listed on the worker thread (WorkerPool -> FtpRegistry).
+        tab.virtual_title = fs::FtpCanonicalText(ftp);
+        tab.net_readonly = false;  // an earlier Auth banner must not outlive a retry
+        tab.loading = true;
+        tab.SetSnapshot(nullptr);
+        tab.banner_title.clear();
+        tab.banner_message.clear();
+        tab.pending_generation = s.worker.Refresh(
+            path, tab.sort_column, tab.sort_direction, tab.EffectiveGroup(), nullptr, tab.EffectiveFolderSort());
+        return;
+    }
+
     std::wstring kind, rest;
     app::ParsePulsePath(path, &kind, &rest);
     if (kind == L"changes") {
@@ -1898,7 +1915,17 @@ static bool ApplyWorkerResultToWindow(AppState& s, app::WorkResult& res, bool ag
             tab->banner_message = tab->snapshot
                 ? l10n::Get(l10n::StringId::CachedReadOnly)
                 : l10n::Get(l10n::StringId::DirectoryUnavailable);
-            if (res.device_error) {
+            if (res.ftp_error) {
+                // An ftp:// folder that could not be listed: the server said no.
+                using I = l10n::StringId;
+                I message = I::DirectoryUnavailable;
+                if (static_cast<app::FtpError>(res.ftp_error) == app::FtpError::Auth)
+                    message = I::IfTheServerAsksYouToSignInEnterTheUserNameAndPasswordInTheWi;
+                tab->net_readonly = true;
+                tab->banner_title = l10n::Get(I::CannotOpen);
+                tab->banner_message = l10n::Get(message);
+                if (!tab->snapshot) tab->SetSnapshot(std::make_shared<std::vector<fs::DirEntry>>());
+            } else if (res.device_error) {
                 // A phone folder that could not be listed: say what to do.
                 using I = l10n::StringId;
                 I title = I::CannotOpen, message = I::DeviceFolderFailed;
@@ -3551,6 +3578,10 @@ void OpenSelected(AppState& s, bool folder_in_new_window) {
             OpenVfsFileAsync(s, full, e.name);
         } else if (e.link_target.empty() && IsExtensionPackageFilePath(full) && OpenExtensionPackageInStore(s, full)) {
             RecordRecentOpen(s, full, app::PlaceItemKind::File);
+        } else if (fs::IsFtpUrl(full)) {
+            // A remote file has no local path to hand a shell verb: fetch a copy
+            // first and open that one (ApplyFtpCacheReady finishes the job).
+            app::FtpCache::Instance().Request(full, s.hwnd, false);
         } else {
             s.ops.OpenWith(full);
             RecordRecentOpen(s, full, app::PlaceItemKind::File);
@@ -3569,6 +3600,10 @@ void OpenSelected(AppState& s, bool folder_in_new_window) {
             continue;  // like folders: one at a time
         if (e.is_dir || (!e.link_target.empty() && e.link_target_is_dir)) continue;
         std::wstring full = EntryFullPath(*tab, index);
+        if (fs::IsFtpUrl(full)) {
+            app::FtpCache::Instance().Request(full, s.hwnd, false);
+            continue;
+        }
         if (!full.empty()) {
             if (pulse::extensions::vfs::IsVfsPath(full)) {
                 if (vfs_open_count < 8) {
@@ -3657,6 +3692,17 @@ void GoUp(AppState& s) {
     if (!tab) return;
     if (IsRecycleTab(tab)) {
         NavigateTo(s, L"");
+        return;
+    }
+    fs::FtpUrl ftp_up;
+    if (fs::ParseFtpUrl(tab->current_path, ftp_up)) {
+        // Up inside one server; the server root has nothing above it.
+        const std::wstring parent = fs::FtpParentPath(ftp_up.path);
+        if (parent != ftp_up.path) {
+            fs::FtpUrl target = ftp_up;
+            target.path = parent;
+            NavigateTo(s, fs::FtpCanonicalText(target));
+        }
         return;
     }
     if (fs::IsDevicePath(tab->current_path)) {
