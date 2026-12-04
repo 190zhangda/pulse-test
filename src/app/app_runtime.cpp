@@ -1,6 +1,7 @@
 #include "../common/runtime_log.h"
 #include "extensions/native/settings_pages_host.h"
 #include "extension_store_ui.h"
+#include "network_drive_login.h"
 #include "extensions/native/previews_adapter.h"
 #include "pane_layout_controls.h"
 #include "recycle_shell_watch.h"
