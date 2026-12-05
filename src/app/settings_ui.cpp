@@ -534,7 +534,9 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
             app::NetworkDriveEntry entry = entries[static_cast<size_t>(hit.index)];
             entry.auto_connect = !entry.auto_connect;
             store.Upsert(static_cast<size_t>(hit.index), entry, store.PasswordFor(entry.unc));
-            store.Save();
+            // Switching it back on signs it in right away, so the row stops
+            // saying 手动连接 and shows the real state.
+            if (entry.auto_connect) app::StartNetworkDriveConnect(s.hwnd);
             InvalidateRect(s.hwnd, nullptr, FALSE);
         }
         return true;
@@ -543,14 +545,17 @@ bool HandleSettingsControl(AppState& s,const H& hit) {
         auto& store = app::NetworkDriveStore::Instance();
         const auto entries = store.Entries();
         if (hit.index < 0 || static_cast<size_t>(hit.index) >= entries.size()) return true;
+        const app::NetworkDriveEntry removed = entries[static_cast<size_t>(hit.index)];
         ui::ConfirmDialogSpec confirm;
         confirm.title = l10n::Get(I::SettingsNetworkDriveRemoveTitle);
-        confirm.message = entries[static_cast<size_t>(hit.index)].unc;
+        confirm.message = removed.unc;
         confirm.note = l10n::Get(I::SettingsNetworkDriveRemoveDesc);
         confirm.confirm_text = l10n::Get(I::Remove);
         confirm.danger = true;
-        if (ui::ShowConfirmDialog(s.hwnd, confirm, s.darkMode, s.accentColor))
+        if (ui::ShowConfirmDialog(s.hwnd, confirm, s.darkMode, s.accentColor)) {
             store.Remove(static_cast<size_t>(hit.index));
+            s.notification_toast.Show(s.hwnd, l10n::Get(I::SettingsNetworkDrives), removed.unc, false);
+        }
         InvalidateRect(s.hwnd, nullptr, FALSE);
         return true;
     }

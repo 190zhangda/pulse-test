@@ -19,7 +19,6 @@ namespace pulse::app {
 namespace {
 
 constexpr wchar_t kCredTargetPrefix[] = L"Pulse:NetworkDrive:";
-constexpr size_t kMaxEntries = 32;
 
 std::wstring Folded(std::wstring_view text) {
     std::wstring out(text);
@@ -35,7 +34,7 @@ std::wstring Trimmed(std::wstring_view text) {
     return std::wstring(text.substr(first, last - first));
 }
 
-// "\\host\share" with trailing separators gone; empty when it is not a share.
+// "\\host\share" exactly; the caller normalizes what the user typed first.
 std::wstring NormalizeUnc(std::wstring_view raw) {
     std::wstring path = Trimmed(raw);
     for (auto& c : path) if (c == L'/') c = L'\\';
@@ -45,6 +44,38 @@ std::wstring NormalizeUnc(std::wstring_view raw) {
     if (slash == std::wstring::npos || slash + 1 >= path.size()) return {};
     return path;
 }
+
+std::wstring NormalizeShareAddress(std::wstring_view raw) {
+    std::wstring text = Trimmed(raw);
+    if (text.empty()) return {};
+    // A mapped drive letter ("Z:\", "Z:") names a share we cannot read back
+    // without asking the network; take what Windows already mapped for it.
+    if (text.size() >= 2 && text[1] == L':') {
+        const std::wstring local = text.substr(0, 2);
+        wchar_t remote[520]{};
+        DWORD size = 520;
+        if (WNetGetConnectionW(local.c_str(), remote, &size) == NO_ERROR)
+            return NormalizeUnc(remote);
+        return {};
+    }
+    // A scheme: smb://host/share, file://\\host\share, \\?\UNC\host\share.
+    const auto scheme = text.find(L"://");
+    if (scheme != std::wstring::npos) {
+        const std::wstring prefix = Folded(text.substr(0, scheme));
+        if (prefix != L"smb" && prefix != L"cifs" && prefix != L"file") return {};
+        text = text.substr(scheme + 3);
+        // file://\\host\share puts the slashes back in the remainder.
+        while (!text.empty() && (text.front() == L'/' || text.front() == L'\\')) text.erase(text.begin());
+    }
+    if (text.size() > 8 && text.compare(0, 8, L"\\\\?\\UNC\\") == 0) text = L"\\\\" + text.substr(8);
+    else if (text.size() > 4 && text.compare(0, 4, L"\\\\?\\") == 0) text = text.substr(4);
+    for (auto& c : text) if (c == L'/') c = L'\\';
+    while (!text.empty() && text.front() == L'\\') text.erase(text.begin());
+    // "host\share" typed without the leading backslashes is the common case.
+    return NormalizeUnc(L"\\\\" + text);
+}
+
+size_t MaxNetworkDrives() { return 32; }
 
 std::wstring CredTarget(const std::wstring& unc) { return kCredTargetPrefix + Folded(unc); }
 
@@ -132,7 +163,7 @@ void NetworkDriveStore::Load(const std::wstring& file) {
         enabled = json::ExtractBool(text, L"enabled", true);
         const std::wstring array = json::ExtractArray(text, L"drives");
         size_t pos = 0;
-        while (pos < array.size() && loaded.size() < kMaxEntries) {
+            while (pos < array.size() && loaded.size() < MaxNetworkDrives()) {
             const size_t open = array.find(L'{', pos);
             if (open == std::wstring::npos) break;
             size_t depth = 0, end = open;
@@ -185,23 +216,28 @@ std::vector<NetworkDriveEntry> NetworkDriveStore::Entries() const {
     return entries_;
 }
 
-void NetworkDriveStore::Upsert(size_t index, const NetworkDriveEntry& entry_in,
+bool NetworkDriveStore::Upsert(size_t index, const NetworkDriveEntry& entry_in,
                                const std::wstring& password) {
     NetworkDriveEntry entry = entry_in;
-    entry.unc = NormalizeUnc(entry.unc);
+    entry.unc = NormalizeShareAddress(entry.unc);
     entry.user = Trimmed(entry.user);
-    if (entry.unc.empty()) return;
+    if (entry.unc.empty()) return false;
     std::wstring removed_unc, removed_user;
     bool replaced = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (index < entries_.size()) {
-            removed_unc = entries_[index].unc;
-            removed_user = entries_[index].user;
+        // The same share twice would sign in twice; treat it as an edit.
+        size_t target = index;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (Folded(entries_[i].unc) == Folded(entry.unc)) { target = i; break; }
+        }
+        if (target < entries_.size()) {
+            removed_unc = entries_[target].unc;
+            removed_user = entries_[target].user;
             replaced = true;
-            entries_[index] = entry;
+            entries_[target] = entry;
         } else {
-            if (entries_.size() >= kMaxEntries) return;
+            if (entries_.size() >= MaxNetworkDrives()) return false;
             entries_.push_back(entry);
         }
         revision_.fetch_add(1, std::memory_order_relaxed);
@@ -215,6 +251,7 @@ void NetworkDriveStore::Upsert(size_t index, const NetworkDriveEntry& entry_in,
                                     {{"error", static_cast<uint64_t>(GetLastError())}});
     }
     Save();
+    return true;
 }
 
 void NetworkDriveStore::Remove(size_t index) {

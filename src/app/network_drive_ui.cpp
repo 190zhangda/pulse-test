@@ -19,7 +19,12 @@ std::string Utf8(const std::wstring& text) { return json::Utf8(text); }
 
 // 添加 / 编辑 one drive. 编辑 keeps the saved password unless the box is typed
 // into; adding with an empty box means "the Windows sign-in name".
-bool ShowDriveForm(AppState& s, size_t index) {
+// `add_error` is a message for the top of the form: the previous attempt was
+// rejected (a share path is required), so the dialog reopens with the text
+// still in it instead of closing on nothing. `keep_password` carries what was
+// typed back into the box so it does not have to be entered again.
+bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
+                   app::NetworkDriveEntry keep = {}, std::wstring keep_password = {}) {
     const HWND owner = s.hwnd;
     const AppState* identity = &s;
     auto& store = app::NetworkDriveStore::Instance();
@@ -30,12 +35,17 @@ bool ShowDriveForm(AppState& s, size_t index) {
         if (index >= entries.size()) return false;
         draft = entries[index];
     }
-    const bool has_password = editing && !store.PasswordFor(draft.unc).empty();
+    if (!keep.unc.empty()) draft = keep;  // re-opened after a rejected attempt
+    const bool has_password = editing && !store.PasswordFor(draft.unc).empty() &&
+        keep_password.empty();
 
     auto dialog = std::make_shared<ui::FormDialog>();
     ui::FormDialogSpec spec;
     spec.title = l10n::Get(editing ? I::SettingsNetworkDriveEdit : I::SettingsNetworkDriveAdd);
-    spec.message = l10n::Get(editing ? I::SettingsNetworkDriveEditDesc : I::SettingsNetworkDriveAddDesc);
+    spec.message = add_error.empty()
+        ? l10n::Get(editing ? I::SettingsNetworkDriveEditDesc : I::SettingsNetworkDriveAddDesc)
+        : add_error;
+    if (!add_error.empty()) spec.icon = ui::FormDialogIcon::Warning;
     spec.width_dip = 520;
     spec.form_height_dip = editing ? 190 : 150;
     spec.buttons = {{l10n::Get(I::Save), ui::FormDialogButtonKind::Primary}, {l10n::Get(I::Cancel)}};
@@ -85,11 +95,11 @@ bool ShowDriveForm(AppState& s, size_t index) {
 
     tree.state = {{"unc", Utf8(draft.unc)},
                   {"user", Utf8(draft.user)},
-                  {"password", ""},
+                  {"password", Utf8(keep_password)},
                   {"auto", draft.auto_connect ? "true" : "false"}};
     spec.form = std::move(tree);
 
-    spec.on_closed = [dialog, owner, identity, index, has_password](
+    spec.on_closed = [dialog, owner, identity, index, has_password, keep_password](
                          int button, std::vector<extensions::UiStateEntry> states) {
         if (button != 0 || !IsWindow(owner) || GetAppState(owner) != identity) return;
         AppState* live = GetAppState(owner);
@@ -104,14 +114,27 @@ bool ShowDriveForm(AppState& s, size_t index) {
             else if (state.key == "password") typed_password = json::Wide(state.value);
             else if (state.key == "auto") entry.auto_connect = state.value == "true";
         }
-        if (entry.unc.empty()) return;
+        if (entry.unc.empty()) {
+            // Nothing to save yet: reopen with the same text rather than closing
+            // on a no-op the user cannot see.
+            ShowDriveForm(*live, index, l10n::Get(I::SettingsNetworkDriveAddressInvalid),
+                          entry, typed_password);
+            return;
+        }
         // Untouched password box: keep what is saved.
         const std::wstring password = typed_password.empty() && has_password
             ? app::NetworkDriveStore::Instance().PasswordFor(entry.unc)
             : typed_password;
-        app::NetworkDriveStore::Instance().Upsert(index, entry, password);
-        app::NetworkDriveStore::Instance().Save();
+        if (!app::NetworkDriveStore::Instance().Upsert(index, entry, password)) {
+            // Not a share path, or the list is full.
+            ShowDriveForm(*live, index,
+                          l10n::Get(index == SIZE_MAX ? I::SettingsNetworkDriveAddressInvalid
+                                                      : I::SettingsNetworkDriveFull),
+                          entry, typed_password);
+            return;
+        }
         app::StartNetworkDriveConnect(owner);  // sign it in now; the row then says how it went
+        live->notification_toast.Show(owner, l10n::Get(I::SettingsNetworkDrives), entry.unc, false);
         InvalidateRect(owner, nullptr, FALSE);
     };
     if (dialog->Show(owner, std::move(spec), s.darkMode, s.accentColor)) return true;

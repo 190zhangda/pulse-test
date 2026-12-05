@@ -6668,6 +6668,7 @@ enum class StringId : UINT {
     SettingsNetworkDriveEditDesc = IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC,
     SettingsNetworkDriveRemoveTitle = IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE,
     SettingsNetworkDriveRemoveDesc = IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC,
+    SettingsNetworkDriveFull = IDS_SETTINGS_NETWORK_DRIVE_FULL,
 };
 
 bool IsLanguageId(std::wstring_view id) noexcept;

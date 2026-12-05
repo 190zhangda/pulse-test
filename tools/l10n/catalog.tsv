@@ -6685,3 +6685,4 @@ SettingsNetworkDriveEdit	IDS_SETTINGS_NETWORK_DRIVE_EDIT	8058	编辑网络驱动
 SettingsNetworkDriveEditDesc	IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC	8059	修改地址、用户名或密码；密码留空则保持原样。	Change the address, the user name or the password; an empty password box keeps the saved one.	修改位址、使用者名稱或密碼；密碼留空則保持原樣。
 SettingsNetworkDriveRemoveTitle	IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE	8060	移除这个网络驱动器？	Remove this network drive?	移除這個網路磁碟機？
 SettingsNetworkDriveRemoveDesc	IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC	8061	会删除保存的凭证，下次启动不再登录；已连接的驱动器保留到重启。	Its saved credentials go too, so it is not signed in at the next start. A drive connected now stays until this session ends.	會刪除儲存的認証，下次啟動不再登入；已連線的磁碟機保留到重新啟動。
+SettingsNetworkDriveFull	IDS_SETTINGS_NETWORK_DRIVE_FULL	8062	已达到 32 个的上限，请先删除不用的。	The list is full (32). Remove one you no longer need first.	已達到 32 個的上限，請先刪除不用的。

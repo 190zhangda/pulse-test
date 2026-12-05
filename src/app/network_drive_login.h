@@ -53,8 +53,10 @@ public:
 
     std::vector<NetworkDriveEntry> Entries() const;
     // Adds (index == SIZE_MAX) or replaces one entry and its password. An empty
-    // password clears the saved credential.
-    void Upsert(size_t index, const NetworkDriveEntry& entry, const std::wstring& password);
+    // password clears the saved credential. False when the address is not a
+    // share path or the list is full, so the caller can say why instead of
+    // closing silently.
+    bool Upsert(size_t index, const NetworkDriveEntry& entry, const std::wstring& password);
     void Remove(size_t index);
     // The saved password for `unc`, empty when there is none.
     std::wstring PasswordFor(const std::wstring& unc) const;
@@ -65,6 +67,14 @@ public:
 
     // Writes the list; the password never goes in the file.
     void Save();
+};
+
+// "\\host\share" from what the user typed: a bare host becomes \\host, a
+// "Z:\x" or "smb://host/share" style text is reduced to the share path, and
+// slashes are accepted. Empty when nothing usable is left.
+std::wstring NormalizeShareAddress(std::wstring_view raw);
+// The full list is capped; the settings page says so when it is reached.
+size_t MaxNetworkDrives();
 
 private:
     NetworkDriveStore() = default;

@@ -6678,5 +6678,6 @@
 #define IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC                                             8059
 #define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE                                          8060
 #define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC                                           8061
+#define IDS_SETTINGS_NETWORK_DRIVE_FULL                                                  8062
 
 #endif  // PULSE_STRING_IDS_H

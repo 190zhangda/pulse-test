@@ -6656,4 +6656,5 @@ BEGIN
     IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC "修改位址、使用者名稱或密碼；密碼留空則保持原樣。"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE "移除這個網路磁碟機？"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC "會刪除儲存的認証，下次啟動不再登入；已連線的磁碟機保留到重新啟動。"
+    IDS_SETTINGS_NETWORK_DRIVE_FULL "已達到 32 個的上限，請先刪除不用的。"
 END

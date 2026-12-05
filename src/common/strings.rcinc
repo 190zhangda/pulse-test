@@ -6658,6 +6658,7 @@ BEGIN
     IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC "修改地址、用户名或密码；密码留空则保持原样。"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE "移除这个网络驱动器？"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC "会删除保存的凭证，下次启动不再登录；已连接的驱动器保留到重启。"
+    IDS_SETTINGS_NETWORK_DRIVE_FULL "已达到 32 个的上限，请先删除不用的。"
 END
 
 LANGUAGE 0x09, 0x01
@@ -13315,6 +13316,7 @@ BEGIN
     IDS_SETTINGS_NETWORK_DRIVE_EDIT_DESC "Change the address, the user name or the password; an empty password box keeps the saved one."
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE "Remove this network drive?"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC "Its saved credentials go too, so it is not signed in at the next start. A drive connected now stays until this session ends."
+    IDS_SETTINGS_NETWORK_DRIVE_FULL "The list is full (32). Remove one you no longer need first."
 END
 
 // Traditional Chinese (Taiwan), generated from the Simplified entries above.
