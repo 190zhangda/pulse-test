@@ -34,7 +34,6 @@ std::wstring Trimmed(std::wstring_view text) {
     return std::wstring(text.substr(first, last - first));
 }
 
-// "\\host\share" exactly; the caller normalizes what the user typed first.
 std::wstring NormalizeUnc(std::wstring_view raw) {
     std::wstring path = Trimmed(raw);
     for (auto& c : path) if (c == L'/') c = L'\\';
@@ -44,38 +43,6 @@ std::wstring NormalizeUnc(std::wstring_view raw) {
     if (slash == std::wstring::npos || slash + 1 >= path.size()) return {};
     return path;
 }
-
-std::wstring NormalizeShareAddress(std::wstring_view raw) {
-    std::wstring text = Trimmed(raw);
-    if (text.empty()) return {};
-    // A mapped drive letter ("Z:\", "Z:") names a share we cannot read back
-    // without asking the network; take what Windows already mapped for it.
-    if (text.size() >= 2 && text[1] == L':') {
-        const std::wstring local = text.substr(0, 2);
-        wchar_t remote[520]{};
-        DWORD size = 520;
-        if (WNetGetConnectionW(local.c_str(), remote, &size) == NO_ERROR)
-            return NormalizeUnc(remote);
-        return {};
-    }
-    // A scheme: smb://host/share, file://\\host\share, \\?\UNC\host\share.
-    const auto scheme = text.find(L"://");
-    if (scheme != std::wstring::npos) {
-        const std::wstring prefix = Folded(text.substr(0, scheme));
-        if (prefix != L"smb" && prefix != L"cifs" && prefix != L"file") return {};
-        text = text.substr(scheme + 3);
-        // file://\\host\share puts the slashes back in the remainder.
-        while (!text.empty() && (text.front() == L'/' || text.front() == L'\\')) text.erase(text.begin());
-    }
-    if (text.size() > 8 && text.compare(0, 8, L"\\\\?\\UNC\\") == 0) text = L"\\\\" + text.substr(8);
-    else if (text.size() > 4 && text.compare(0, 4, L"\\\\?\\") == 0) text = text.substr(4);
-    for (auto& c : text) if (c == L'/') c = L'\\';
-    while (!text.empty() && text.front() == L'\\') text.erase(text.begin());
-    // "host\share" typed without the leading backslashes is the common case.
-    return NormalizeUnc(L"\\\\" + text);
-}
-
-size_t MaxNetworkDrives() { return 32; }
 
 std::wstring CredTarget(const std::wstring& unc) { return kCredTargetPrefix + Folded(unc); }
 
@@ -141,6 +108,37 @@ std::wstring SerializeAll(const std::vector<NetworkDriveEntry>& entries) {
 }
 
 }  // namespace
+
+std::wstring NormalizeShareAddress(std::wstring_view raw) {
+    std::wstring text = Trimmed(raw);
+    if (text.empty()) return {};
+    // A mapped drive letter ("Z:\", "Z:") names a share we cannot read back
+    // without asking the network; take what Windows already mapped for it.
+    if (text.size() >= 2 && text[1] == L':') {
+        const std::wstring local = text.substr(0, 2);
+        wchar_t remote[520]{};
+        DWORD size = 520;
+        if (WNetGetConnectionW(local.c_str(), remote, &size) == NO_ERROR)
+            return NormalizeUnc(remote);
+        return {};
+    }
+    // A scheme: smb://host/share, file://host/share (or with backslashes).
+    const auto scheme = text.find(L"://");
+    if (scheme != std::wstring::npos) {
+        const std::wstring prefix = Folded(text.substr(0, scheme));
+        if (prefix != L"smb" && prefix != L"cifs" && prefix != L"file") return {};
+        text = text.substr(scheme + 3);
+        while (!text.empty() && (text.front() == L'/' || text.front() == L'\\')) text.erase(text.begin());
+    }
+    if (text.size() > 8 && text.compare(0, 8, L"\\\\?\\UNC\\") == 0) text = L"\\\\" + text.substr(8);
+    else if (text.size() > 4 && text.compare(0, 4, L"\\\\?\\") == 0) text = text.substr(4);
+    for (auto& c : text) if (c == L'/') c = L'\\';
+    while (!text.empty() && text.front() == L'\\') text.erase(text.begin());
+    // "host\share" typed without the leading backslashes is the common case.
+    return NormalizeUnc(L"\\\\" + text);
+}
+
+size_t MaxNetworkDrives() { return 32; }
 
 wchar_t FirstFreeDriveLetter() {
     const DWORD mask = GetLogicalDrives();

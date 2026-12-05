@@ -67,14 +67,6 @@ public:
 
     // Writes the list; the password never goes in the file.
     void Save();
-};
-
-// "\\host\share" from what the user typed: a bare host becomes \\host, a
-// "Z:\x" or "smb://host/share" style text is reduced to the share path, and
-// slashes are accepted. Empty when nothing usable is left.
-std::wstring NormalizeShareAddress(std::wstring_view raw);
-// The full list is capped; the settings page says so when it is reached.
-size_t MaxNetworkDrives();
 
 private:
     NetworkDriveStore() = default;
@@ -85,6 +77,13 @@ private:
     std::atomic<bool> enabled_{true};
     std::atomic<uint64_t> revision_{1};
 };
+
+// "\\host\share" from what the user typed: a bare host becomes \\host, a
+// "Z:\x" or "smb://host/share" style text is reduced to the share path, and
+// slashes are accepted. Empty when nothing usable is left.
+std::wstring NormalizeShareAddress(std::wstring_view raw);
+// The full list is capped; the settings page says so when it is reached.
+size_t MaxNetworkDrives();
 
 // Signs every enabled entry in, on a worker thread, then posts
 // WM_NETWORK_DRIVES_DONE with a std::vector<NetworkDriveResult>* in lParam
