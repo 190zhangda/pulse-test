@@ -1609,7 +1609,8 @@ struct WindowViewModel {
     // saved share, so the page can list them without touching the store file.
     bool settings_network_drives_enabled = true;
     struct NetworkDriveViewRow {
-        std::wstring unc;
+        std::wstring address;
+        int kind = 0;   // app::NetworkDriveKind: 0 SMB, 1 FTP, 2 HTTP(S)
         std::wstring user;
         wchar_t letter = 0;
         bool auto_connect = true;

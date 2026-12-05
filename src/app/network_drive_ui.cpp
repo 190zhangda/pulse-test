@@ -35,8 +35,8 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
         if (index >= entries.size()) return false;
         draft = entries[index];
     }
-    if (!keep.unc.empty()) draft = keep;  // re-opened after a rejected attempt
-    const bool has_password = editing && !store.PasswordFor(draft.unc).empty() &&
+    if (!keep.address.empty()) draft = keep;  // re-opened after a rejected attempt
+    const bool has_password = editing && !store.PasswordFor(draft.address).empty() &&
         keep_password.empty();
 
     auto dialog = std::make_shared<ui::FormDialog>();
@@ -61,8 +61,10 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
     address.type = extensions::UiNodeType::TextInput;
     address.state = "unc";
     address.text = Utf8(l10n::Get(I::SettingsNetworkDriveAddress));
+    // All three kinds are accepted; the placeholder shows the common one.
     address.placeholder = Utf8(L"\\\\server\\share");
-    address.validation = extensions::UiValidation{true, 5, 260,
+    address.helper = Utf8(l10n::Get(I::SettingsNetworkDriveAddressHint));
+    address.validation = extensions::UiValidation{true, 3, 512,
         Utf8(l10n::Get(I::SettingsNetworkDriveAddressInvalid))};
     tree.root.children.push_back(std::move(address));
 
@@ -93,7 +95,7 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
         tree.root.children.push_back(std::move(auto_row));
     }
 
-    tree.state = {{"unc", Utf8(draft.unc)},
+    tree.state = {{"unc", Utf8(draft.address)},
                   {"user", Utf8(draft.user)},
                   {"password", Utf8(keep_password)},
                   {"auto", draft.auto_connect ? "true" : "false"}};
@@ -109,12 +111,12 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
         if (index != SIZE_MAX && index < existing.size()) entry = existing[index];
         std::wstring typed_password;
         for (const auto& state : states) {
-            if (state.key == "unc") entry.unc = json::Wide(state.value);
+            if (state.key == "unc") entry.address = json::Wide(state.value);
             else if (state.key == "user") entry.user = json::Wide(state.value);
             else if (state.key == "password") typed_password = json::Wide(state.value);
             else if (state.key == "auto") entry.auto_connect = state.value == "true";
         }
-        if (entry.unc.empty()) {
+        if (entry.address.empty()) {
             // Nothing to save yet: reopen with the same text rather than closing
             // on a no-op the user cannot see.
             ShowDriveForm(*live, index, l10n::Get(I::SettingsNetworkDriveAddressInvalid),
@@ -123,7 +125,7 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
         }
         // Untouched password box: keep what is saved.
         const std::wstring password = typed_password.empty() && has_password
-            ? app::NetworkDriveStore::Instance().PasswordFor(entry.unc)
+            ? app::NetworkDriveStore::Instance().PasswordFor(entry.address)
             : typed_password;
         if (!app::NetworkDriveStore::Instance().Upsert(index, entry, password)) {
             // Not a share path, or the list is full.
@@ -134,7 +136,7 @@ bool ShowDriveForm(AppState& s, size_t index, std::wstring add_error = {},
             return;
         }
         app::StartNetworkDriveConnect(owner);  // sign it in now; the row then says how it went
-        live->notification_toast.Show(owner, l10n::Get(I::SettingsNetworkDrives), entry.unc, false);
+        live->notification_toast.Show(owner, l10n::Get(I::SettingsNetworkDrives), entry.address, false);
         InvalidateRect(owner, nullptr, FALSE);
     };
     if (dialog->Show(owner, std::move(spec), s.darkMode, s.accentColor)) return true;

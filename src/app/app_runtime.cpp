@@ -3082,7 +3082,8 @@ ui::WindowViewModel BuildVm(AppState& s, bool probe_details) {
         vm.settings_network_drives.clear();
         for (const auto& entry : drives.Entries()) {
             ui::WindowViewModel::NetworkDriveViewRow row;
-            row.unc = entry.unc;
+            row.address = entry.address;
+            row.kind = static_cast<int>(entry.kind);
             row.user = entry.user;
             row.letter = entry.letter;
             row.auto_connect = entry.auto_connect;

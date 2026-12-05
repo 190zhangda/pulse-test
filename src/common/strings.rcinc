@@ -6659,6 +6659,10 @@ BEGIN
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE "移除这个网络驱动器？"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC "会删除保存的凭证，下次启动不再登录；已连接的驱动器保留到重启。"
     IDS_SETTINGS_NETWORK_DRIVE_FULL "已达到 32 个的上限，请先删除不用的。"
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_SMB "共享文件夹"
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_FTP "FTP 服务器"
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_HTTP "WebDAV / HTTP"
+    IDS_SETTINGS_NETWORK_DRIVE_ADDRESS_HINT "支持 \\\\服务器\\共享、ftp://服务器/路径、http(s)://服务器/路径（WebDAV）"
 END
 
 LANGUAGE 0x09, 0x01
@@ -13317,6 +13321,10 @@ BEGIN
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE "Remove this network drive?"
     IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC "Its saved credentials go too, so it is not signed in at the next start. A drive connected now stays until this session ends."
     IDS_SETTINGS_NETWORK_DRIVE_FULL "The list is full (32). Remove one you no longer need first."
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_SMB "Shared folder"
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_FTP "FTP server"
+    IDS_SETTINGS_NETWORK_DRIVE_KIND_HTTP "WebDAV / HTTP"
+    IDS_SETTINGS_NETWORK_DRIVE_ADDRESS_HINT "Accepts \\server\share, ftp://server/path and http(s)://server/path (WebDAV)"
 END
 
 // Traditional Chinese (Taiwan), generated from the Simplified entries above.

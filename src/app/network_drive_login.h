@@ -1,17 +1,22 @@
-// network_drive_login.h - 网络驱动器: mapped shares that come back after a reboot.
+// network_drive_login.h - 网络驱动器: remote places that come back after a reboot.
 //
 // Windows forgets a mapped drive when the sign-in session ends unless its
 // credentials are saved, so a share that needs a user name and password has to
 // be signed in again every time (Explorer asks once per session). This store
-// keeps the list the user entered - \\host\share, the user name, an optional
+// keeps the list the user entered - the address, the user name, an optional
 // drive letter - and puts the password in Windows Credential Manager, never in
-// its own json file. At every start Pulse signs each enabled share in again
-// with those credentials and asks Windows to keep the mapping in the profile
-// (CONNECT_UPDATE_PROFILE), so Explorer and the rest of Windows see the drive
-// for the whole session.
+// its own json file.
+//
+// Three kinds of address are accepted:
+//   \\host\share            an SMB share; signed in with WNetAddConnection2 and
+//                           kept in the profile, so Explorer sees the drive.
+//   ftp://[user@]host/path  the built-in FTP client (ftp_registry.h): the sign-in
+//                           is handed to it, so the tab lists the server at once.
+//   http(s)://host/path     WebDAV/HTTP: mapped with WNetAddConnection2 through
+//                           the WebClient redirector, which is what Explorer does.
 //
 // Stored in <Pulse data dir>\network_drives.json; passwords only in the
-// credential vault, under Pulse:NetworkDrive:<lower-case unc>.
+// credential vault, under Pulse:NetworkDrive:<lower-case address>.
 #pragma once
 #include <windows.h>
 
@@ -23,10 +28,13 @@
 
 namespace pulse::app {
 
+enum class NetworkDriveKind : uint8_t { Smb = 0, Ftp = 1, Http = 2 };
+
 struct NetworkDriveEntry {
-    std::wstring unc;          // \\host\share (any case, kept as typed)
-    std::wstring user;         // empty: the Windows sign-in name
-    wchar_t letter = 0;        // 0: the first free letter
+    std::wstring address;      // as normalized: \\host\share, ftp://host/path, https://host/path
+    NetworkDriveKind kind = NetworkDriveKind::Smb;
+    std::wstring user;         // empty: the Windows sign-in name (or anonymous FTP)
+    wchar_t letter = 0;        // 0: the first free letter (SMB/HTTP only)
     bool auto_connect = true;  // sign in again at the next start
     // Filled in by the last attempt; not stored.
     DWORD last_error = 0;
@@ -35,10 +43,12 @@ struct NetworkDriveEntry {
 
 // A sign-in attempt's outcome for one entry.
 struct NetworkDriveResult {
-    std::wstring unc;
+    std::wstring address;
     wchar_t letter = 0;
     DWORD error = 0;
+    bool connected = false;  // true: the address is usable now (a drive letter or a live FTP sign-in)
 };
+
 
 class NetworkDriveStore {
 public:
@@ -53,13 +63,13 @@ public:
 
     std::vector<NetworkDriveEntry> Entries() const;
     // Adds (index == SIZE_MAX) or replaces one entry and its password. An empty
-    // password clears the saved credential. False when the address is not a
-    // share path or the list is full, so the caller can say why instead of
-    // closing silently.
+    // password clears the saved credential. False when the address is not
+    // something this store can sign in or the list is full, so the caller can
+    // say why instead of closing silently.
     bool Upsert(size_t index, const NetworkDriveEntry& entry, const std::wstring& password);
     void Remove(size_t index);
-    // The saved password for `unc`, empty when there is none.
-    std::wstring PasswordFor(const std::wstring& unc) const;
+    // The saved password for `address`, empty when there is none.
+    std::wstring PasswordFor(const std::wstring& address) const;
     uint64_t Revision() const;
 
     // Records what the last attempt did, so the settings rows can say so.
@@ -78,10 +88,11 @@ private:
     std::atomic<uint64_t> revision_{1};
 };
 
-// "\\host\share" from what the user typed: a bare host becomes \\host, a
-// "Z:\x" or "smb://host/share" style text is reduced to the share path, and
-// slashes are accepted. Empty when nothing usable is left.
-std::wstring NormalizeShareAddress(std::wstring_view raw);
+// The normalized form of what the user typed, or empty when nothing usable is
+// left. Accepts \\host\share, host\share, smb://, ftp://, ftps://, http://,
+// https://, file://, \\?\UNC\, forward slashes and a mapped Z: letter. `kind`
+// receives which of the three it is.
+std::wstring NormalizeShareAddress(std::wstring_view raw, NetworkDriveKind* kind = nullptr);
 // The full list is capped; the settings page says so when it is reached.
 size_t MaxNetworkDrives();
 
@@ -90,7 +101,7 @@ size_t MaxNetworkDrives();
 // (the window owns it). Nothing happens while the master switch is off or in
 // an isolated test instance.
 void StartNetworkDriveConnect(HWND owner);
-// The blocking half, also used by 立即连接 in Settings. `progress` may be null.
+// The blocking half, also used by 立即连接 in Settings.
 std::vector<NetworkDriveResult> ConnectNetworkDrives();
 
 // The first free drive letter (Z down to D), 0 when none is left.

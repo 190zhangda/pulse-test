@@ -1591,9 +1591,16 @@ void MainRenderer::DrawSettingsCore(const WindowViewModel& vm, const D2D1_RECT_F
                 MakeBrush(dc,theme.fill_hover,brFillHover_);
                 FillRoundedRect(dc,brFillHover_.get(),card.left+2*scale_,card.top+2*scale_,card.right-card.left-4*scale_,card.bottom-card.top-4*scale_,6*scale_);
             }
-            std::wstring title=d.unc;
+            std::wstring title=d.address;
             if(d.letter) title=std::wstring(1,d.letter)+L":  "+title;
-            std::wstring desc=d.user.empty() ? l10n::Get(I::SettingsNetworkDriveSystemUser) : d.user;
+            // The kind leads the caption: an FTP or WebDAV entry has no drive
+            // letter, so the protocol is what tells the rows apart.
+            static constexpr I kKindNames[]={I::SettingsNetworkDriveKindSmb,
+                I::SettingsNetworkDriveKindFtp,I::SettingsNetworkDriveKindHttp};
+            const int kind=d.kind>=0 && d.kind<=2 ? d.kind : 0;
+            std::wstring desc=l10n::Get(kKindNames[kind]);
+            desc+=L"  \u00B7  ";
+            desc+=d.user.empty() ? l10n::Get(I::SettingsNetworkDriveSystemUser) : d.user;
             if(!d.auto_connect) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveManual);
             else if(d.error!=0) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveFailed);
             else if(d.connected) desc+=L"  \u00B7  "+l10n::Get(I::SettingsNetworkDriveConnected);

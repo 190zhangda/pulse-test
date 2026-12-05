@@ -6679,5 +6679,9 @@
 #define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_TITLE                                          8060
 #define IDS_SETTINGS_NETWORK_DRIVE_REMOVE_DESC                                           8061
 #define IDS_SETTINGS_NETWORK_DRIVE_FULL                                                  8062
+#define IDS_SETTINGS_NETWORK_DRIVE_KIND_SMB                                              8063
+#define IDS_SETTINGS_NETWORK_DRIVE_KIND_FTP                                              8064
+#define IDS_SETTINGS_NETWORK_DRIVE_KIND_HTTP                                             8065
+#define IDS_SETTINGS_NETWORK_DRIVE_ADDRESS_HINT                                          8066
 
 #endif  // PULSE_STRING_IDS_H
