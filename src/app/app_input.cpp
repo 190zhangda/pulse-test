@@ -897,7 +897,8 @@ DWORD ExecuteVirtualFileDrop(AppState& s, const std::vector<std::wstring>& names
     if (!data || ResolveVirtualFileDrop(s, names, pt, keys, allowed) != DROPEFFECT_COPY) return DROPEFFECT_NONE;
     std::wstring destination = s.dropDestDir;
     s.springEntered = false;
-    return ops::QueueVirtualFileDrop(std::move(destination), data, std::move(files)) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    return ops::QueueVirtualFileDrop(std::move(destination), data, std::move(files),
+                                  {}) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
 }
 
 static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>& sources,
@@ -1728,7 +1729,7 @@ void StartDragOut(AppState& s) {
 // Drags every staged item that still exists out of the tray (other apps,
 // panes, sidebar folders). Always a copy, so the tray keeps its items.
 // `only` limits the drag to those item ids (open view rows).
-static void StartTrayDragOut(AppState& s, const std::vector<uint64_t>* only = nullptr) {
+static void StartTrayDragOut(AppState& s, const std::vector<uint64_t>* only) {
     std::vector<std::wstring> paths;
     for (const auto& batch : s.tray.batches())
         for (const auto& item : batch.items) {
