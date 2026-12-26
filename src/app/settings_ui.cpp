@@ -24,6 +24,7 @@
 #include "shortcut_page.h"
 #include "content_scope_mode.h"
 #include "content_pack_ui.h"
+#include "content_folders_menu.h"
 #include "network_drive_login.h"
 #include "network_drive_ui.h"
 #include "ai_pack_ui.h"
