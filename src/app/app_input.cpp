@@ -892,14 +892,6 @@ DWORD ResolveVirtualFileDrop(AppState& s, const std::vector<std::wstring>& names
     return DROPEFFECT_COPY;
 }
 
-DWORD ExecuteVirtualFileDrop(AppState& s, const std::vector<std::wstring>& names, std::vector<FILEDESCRIPTORW> files,
-                             IDataObject* data, POINT pt, DWORD keys, DWORD allowed) {
-    if (!data || ResolveVirtualFileDrop(s, names, pt, keys, allowed) != DROPEFFECT_COPY) return DROPEFFECT_NONE;
-    std::wstring destination = s.dropDestDir;
-    s.springEntered = false;
-    return ops::QueueVirtualFileDrop(std::move(destination), data, std::move(files),
-                                  {}) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
-}
 
 static DWORD ResolveDropTargetImpl(AppState& s, const std::vector<std::wstring>& sources,
                                    POINT pt, DWORD key_state, DWORD allowed,
