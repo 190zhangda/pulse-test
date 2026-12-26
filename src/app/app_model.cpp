@@ -29,6 +29,7 @@
 #include "../common/text_format.h"
 #include "../fs/drive_label.h"
 #include "../fs/drive_kind.h"
+#include "../fs/drive_presence.h"
 #include "../fs/ftp_url.h"
 #include "../fs/bitlocker_volume.h"
 #include "../ui/drive_capacity.h"
