@@ -15,13 +15,17 @@ import unicodedata
 import zipfile
 
 import generate_sdk
+from bundle_native_sdk import THEME_FILES
 import pulse_ext
 import template_catalog
 
 ROOT = Path(__file__).resolve().parents[2]
 MAX_FILE = 32 * 1024 * 1024
 MAX_TOTAL = 64 * 1024 * 1024
-MAX_FILES = 80
+# The packaged manifests reference 69 images. Preserve the original budget
+# for tools and documentation, and allow only the enumerated theme files.
+MAX_REFERENCE_FILES = 80
+MAX_FILES = MAX_REFERENCE_FILES + len(THEME_FILES)
 FIXED_FILES = (
     'LICENSE',
     'sdk/native/README.md',
@@ -29,7 +33,25 @@ FIXED_FILES = (
     'schemas/extensions/store.schema.json',
     'schemas/extensions/action-exposure-policy.json',
     'docs/native-packages.md',
+    'docs/extensions-themes.md',
+    'docs/extensions-native-platform.md',
+    'docs/extensions-sdk-lifecycle-and-support.md',
+    'schemas/extensions/api_metadata.json',
+    'sdk/native/samples/archive-actions/README.md',
+    'sdk/native/samples/rename-selection/README.md',
+    'sdk/native/samples/tree-compare/README.md',
+    'sdk/native/samples/view-selection/README.md',
+    'sdk/native/samples/workbench-customizer/README.md',
+    'sdk/native/samples/workspace-tools/README.md',
+    'tools/extensions/native_strings.py',
+    'tools/extensions/msvc_env.py',
+    'tools/extensions/native_dev.py',
+    'tools/extensions/offline_manifest.py',
+    'tools/extensions/project_creator.py',
     'sdk/native/api-catalog.json',
+    'sdk/native/abi/windows-x64-msvc-1.0.json',
+    'sdk/native/samples/view-selection/plugin.cpp',
+    'sdk/native/samples/workbench-customizer/plugin.cpp',
     'sdk/native/samples/archive/plugin.cpp',
     'sdk/native/ui-model.schema.json',
     'tools/extensions/package_signing.py',
@@ -42,6 +64,7 @@ FIXED_FILES = (
     'schemas/extensions/resource-response.schema.json',
     'schemas/extensions/resource-request.schema.json',
     'schemas/extensions/manifest.schema.json',
+    'schemas/extensions/layout-profile.schema.json',
     'sdk/typescript/index.d.ts',
     'sdk/typescript/manifest.generated.d.ts',
     'sdk/typescript/api.generated.d.ts',
@@ -79,7 +102,8 @@ def safe_name(name):
 
 
 def archive_bytes(files, metadata):
-    if len(files) > MAX_FILES or sum(len(data) for data in files.values()) > MAX_TOTAL:
+    if (len(files) > MAX_FILES or len(set(files).difference(THEME_FILES)) > MAX_REFERENCE_FILES
+            or sum(len(data) for data in files.values()) > MAX_TOTAL):
         raise ValueError('SDK archive exceeds its budget')
     folded = set()
     for name, data in files.items():
@@ -130,6 +154,8 @@ def verify_archive(path):
                 raise ValueError('Unsupported SDK ZIP member')
             folded.add(name.casefold())
             total += entry.file_size
+        if len(folded.difference(THEME_FILES, {'sdk-release.json'})) > MAX_REFERENCE_FILES:
+            raise ValueError('SDK archive exceeds its reference file budget')
         if total > MAX_TOTAL + 65536:
             raise ValueError('SDK decompression budget exceeded')
         if 'sdk-release.json' not in archive.namelist() or archive.getinfo('sdk-release.json').file_size > 65536:
@@ -157,6 +183,18 @@ def verify_archive(path):
         return release, payload
 
 
+def rewrite_links(text, rewrite):
+    # Capturing C++ lambdas use the same punctuation as Markdown links.
+    # Preserve examples byte-for-byte, including inline code and fenced blocks.
+    parts = re.split(r'(```.*?```|~~~.*?~~~)', text, flags=re.S)
+    for index in range(0, len(parts), 2):
+        parts[index] = re.sub(
+            r'`[^`\n]*`|\[([^\]\n]+)\]\(([^)\n]+)\)',
+            lambda match: match[0] if match[1] is None else rewrite(match),
+            parts[index])
+    return ''.join(parts)
+
+
 def portable_documents(files):
     for name in list(files):
         if not name.endswith('.md'):
@@ -172,7 +210,7 @@ def portable_documents(files):
                 return label + ' (source repository: `' + target + '`)'
             raise ValueError('Missing offline documentation link: ' + name + ' -> ' + destination)
         text = files[name].decode('utf-8-sig')
-        files[name] = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', link, text).encode('utf-8')
+        files[name] = rewrite_links(text, link).encode('utf-8')
 
 
 def root_readme(quickstart):
@@ -188,7 +226,15 @@ def root_readme(quickstart):
                     'Executable plugins use the C++ native SDK. No script runtime is included.\n\n'
                     'See the [metadata reference](sdk/native/README.md) and '
                     '[API maintenance contract](sdk/native/README.md).\n\n')
-    return (introduction + re.sub(r'\[([^\]]+)\]\(([^)]+)\)', relocate, quickstart.decode('utf-8-sig'))).encode('utf-8')
+    return (introduction + rewrite_links(quickstart.decode('utf-8-sig'), relocate)).encode('utf-8')
+
+
+def theme_examples(root):
+    """Ship the same explicit theme manifests, icons and wallpapers as the native SDK."""
+    if not (root / 'examples/themes').exists():
+        return {}
+    return {name: regular_bytes(root / name, 1024 * 1024 if name.endswith('.jpg') else 65536)
+            for name in THEME_FILES}
 
 
 def collect(root, preview):
@@ -196,6 +242,7 @@ def collect(root, preview):
     for name in template_catalog.names(root / 'examples/native'):
         relative = 'examples/native/' + name + '/manifest.json'
         files[relative] = regular_bytes(root / relative, 65536)
+    files.update(theme_examples(root))
     files['pulse-ext.cmd'] = LAUNCHER
     files['README.md'] = root_readme(files['docs/extensions-sdk-quickstart.md'])
     files['bin/Pulse.ExtensionPreview.exe'] = regular_bytes(preview)

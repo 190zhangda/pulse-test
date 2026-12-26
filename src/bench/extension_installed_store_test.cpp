@@ -26,6 +26,10 @@ VerifiedPackage Package(const Key& key, int count, const std::string& name) {
     Fixture fixture(key, count, Pe(), "test.archive", name); VerifiedPackage out; std::string error;
     if (!Verify(fixture, out, error)) throw std::runtime_error(error); return out;
 }
+VerifiedPackage VersionedPackage(const Key& key, const std::string& name, const std::string& version) {
+    Fixture fixture(key, 1, Pe(), "test.archive", name, version); VerifiedPackage out; std::string error;
+    if (!Verify(fixture, out, error)) throw std::runtime_error(error); return out;
+}
 VerifiedPackage CustomPackage(const Key& key, int count, std::string dll, const std::string& id, const std::string& name) {
     Fixture fixture(key, count, std::move(dll), id, name); VerifiedPackage out; std::string error;
     if (!Verify(fixture, out, error)) throw std::runtime_error(error); return out;
@@ -55,6 +59,13 @@ int wmain() {
         Check(!ReadInstalledStore(L"relative", snapshot, error), "relative root rejected", error);
         const auto root = Root(L"native"); Install(root, native);
         Check(ReadInstalledStore(root, snapshot, error) && !snapshot.missing && snapshot.entries.size() == 1 && !snapshot.entries[0].enabled && snapshot.entries[0].native_code && snapshot.entries[0].publisher_id == key.publisher.id && snapshot.entries[0].error.empty(), "disabled registry record displayed with verified metadata", error);
+        Check(snapshot.entries[0].version.empty(), "a manifest without showcase.version reports no package version", error);
+        {
+            const auto versioned_root = Root(L"versioned"); Install(versioned_root, VersionedPackage(key, "Versioned", "1.0.23-dev.1"));
+            Check(ReadInstalledStore(versioned_root, snapshot, error) && snapshot.entries.size() == 1 && snapshot.entries[0].error.empty() &&
+                  snapshot.entries[0].version == "1.0.23-dev.1", "signed showcase.version is reported as the package version", error);
+        }
+        Check(ReadInstalledStore(root, snapshot, error) && snapshot.entries.size() == 1, "native snapshot reread", error);
         const auto dll = root / L"binaries" / (native.Declaration().native->sha256 + ".dll");
         fs::rename(dll, dll.wstring() + L".held");
         Check(ReadInstalledStore(root, snapshot, error) && snapshot.entries[0].error.empty(), "snapshot does not read large payload", error);
@@ -146,7 +157,24 @@ int wmain() {
         {
             InstalledStoreService real;
             const auto refresh = real.Refresh(identity_root);
-            Check(real.WaitForPhase(refresh, InstalledStorePhase::Ready, std::chrono::seconds(10)) && real.GetSnapshot().installed->entries.size() == 1, "real worker reads disabled registry snapshot");
+            const auto timeout = std::chrono::seconds(10);
+            const bool initial_ready = real.WaitForPhase(refresh, InstalledStorePhase::Ready, timeout);
+            const auto initial = real.GetSnapshot();
+            Check(initial_ready && initial.installed_current && initial.installed && initial.installed->entries.size() == 1,
+                "real worker reads disabled registry snapshot");
+            const HANDLE locked_registry = CreateFileW((identity_root / L"registry.json").c_str(), GENERIC_READ, 0,
+                nullptr, OPEN_EXISTING, 0, nullptr);
+            if (locked_registry == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot pin isolated registry");
+            const auto blocked_refresh = real.Refresh(identity_root);
+            const bool read_failed = real.WaitForPhase(blocked_refresh, InstalledStorePhase::Failed, timeout);
+            const auto blocked = real.GetSnapshot();
+            CloseHandle(locked_registry);
+            Check(read_failed && !blocked.installed_current && blocked.installed == initial.installed,
+                "failed refresh retains last installed rows without treating them as current");
+            const auto recovered = real.Refresh(identity_root);
+            Check(real.WaitForPhase(recovered, InstalledStorePhase::Ready, timeout) && real.GetSnapshot().installed_current &&
+                real.GetSnapshot().installed && real.GetSnapshot().installed != initial.installed,
+                "registry read after releasing the lock restores authoritative installed status");
             const auto prepare = real.PrepareChange(identity_root, native.Declaration().id, StoreChangeAction::Enable);
             Check(real.WaitForPhase(prepare, InstalledStorePhase::AwaitingConfirmation, std::chrono::seconds(10)) && real.Confirm(prepare, yes) && real.WaitForPhase(prepare, InstalledStorePhase::Changed, std::chrono::seconds(10)) && real.GetSnapshot().installed->entries[0].enabled && real.GetSnapshot().pending_restart, "real worker commits enable then refreshes persisted rows");
             const auto again = real.PrepareChange(identity_root, native.Declaration().id, StoreChangeAction::Enable);

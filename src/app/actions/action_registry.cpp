@@ -15,6 +15,7 @@
 #include "../cloud_roots.h"
 #include "../drive_verbs.h"
 #include "../git_ui.h"
+#include "../git_pack.h"
 #include "../app_messages.h"
 #include "../ai_assistant.h"
 #include "../ai_assistant_chat.h"
@@ -26,6 +27,8 @@
 #include "../app_ops_ui.h"
 #include "../app_runtime.h"
 #include "../folder_alias.h"
+#include "../folder_look.h"
+#include "../../common/folder_card_pictures.h"
 #include "../global_search_controller.h"
 #include "../tab_controller.h"
 #include "../app_navigation.h"
@@ -37,6 +40,8 @@
 #include "../tag_view.h"
 #include "../vertical_tabs.h"
 #include "../window_overview_ui.h"
+#include "../extensions/runtime.h"
+#include "../extensions/native/command_contributions.h"
 #include "../../common/localization.h"
 #include "../../fs/bitlocker_volume.h"
 #include "../../fs/cloud_state.h"
@@ -44,8 +49,10 @@
 #include "../../ui/command_icons.h"
 #include "../../ui/ui_renderer.h"
 
+#include <deque>
 #include <iterator>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace pulse::app::actions {
@@ -176,6 +183,80 @@ POINT BelowAddress(AppState& s) {
 }
 
 void ShowTagPickerBelowAddress(AppState& s) { ShowTagPicker(s, BelowAddress(s)); }
+
+// Mirror the context menu's selection rules. Never probe files or decode
+// covers on the UI thread. RunAction rechecks eligibility before dispatch.
+std::wstring FolderCardTarget(AppState& s, ActionView& v, bool picture) {
+    const auto* tab = ActiveTab(s);
+    if (!s.appPrefs.folder_card_style) {
+        Off(v, I::FolderCardStyle);
+        return {};
+    }
+    if (!NeedOne(s, v)) return {};
+    if (!tab->snapshot || tab->loading || tab->pending_generation || IsRecycleTab(tab) ||
+        tab->current_path.empty() || fs::IsVirtualPath(tab->current_path)) {
+        Off(v, I::ActWhyNotFolder);
+        return {};
+    }
+    const auto selected = tab->SelectedIndices();
+    if (selected.size() != 1 || selected[0] < 0 || static_cast<size_t>(selected[0]) >= tab->EntryCount() ||
+        tab->EntryAt(static_cast<size_t>(selected[0])).is_dir == picture) {
+        Off(v, picture ? I::PickerPictures : I::ActWhyNotFolder);
+        return {};
+    }
+    const auto path = EntryFullPath(*tab, selected[0]);
+    if (path.empty() || fs::IsVirtualPath(path)) {
+        Off(v, I::ActWhyNotFolder);
+        return {};
+    }
+    return path;
+}
+
+void FillFolderLook(AppState& s, ActionView& v) {
+    const auto folder = FolderCardTarget(s, v, false);
+    if (folder.empty()) return;
+    auto& looks = FolderLookStore::Instance();
+    const int look = looks.Find(folder);
+    const auto cover = looks.Cover(folder);
+    const auto add = [&](int code, I label) {
+        ui::FluentMenuItem row;
+        row.command = CmdFolderLookBase + code;
+        row.text = Text(label);
+        row.radio_group = true;
+        row.radio = cover.empty() && look == code;
+        if (row.radio) v.value = row.text;
+        v.choices.push_back(std::move(row));
+    };
+    add(0, I::FolderLookDefault);
+    static constexpr I textures[] = {I::FolderCardSilver, I::FolderCardChampagne, I::FolderCardViolet,
+        I::FolderCardCrimson, I::FolderCardJade, I::FolderCardMist, I::FolderCardPlum};
+    static constexpr I colors[] = {I::ColorOrange, I::ColorGreen, I::ColorBlue, I::ColorPurple,
+        I::ActColorPink, I::ColorGray};
+    static_assert(std::size(textures) == kFolderLookTextureLast - kFolderLookTextureFirst + 1);
+    static_assert(std::size(colors) == kFolderLookColorCount);
+    for (int i = kFolderLookTextureFirst; i <= kFolderLookTextureLast; ++i)
+        add(i, textures[i - kFolderLookTextureFirst]);
+    for (int i = 0; i < kFolderLookColorCount; ++i) add(kFolderLookColorFirst + i, colors[i]);
+    if (!cover.empty()) v.value = Text(I::FolderCardPhotos);
+}
+
+void FillFolderCoverPicker(AppState& s, ActionView& v) {
+    (void)FolderCardTarget(s, v, false);
+}
+
+void FillFolderCoverToggle(AppState& s, ActionView& v) {
+    auto path = FolderCardTarget(s, v, true);
+    if (path.empty()) return;
+    auto picture = FolderLookStore::PlainCoverPath(std::move(path));
+    const auto last = picture.find_last_of(L"\\/");
+    if (!FolderLookStore::ValidCoverPath(picture) || FolderCardPictureRank(picture) >= 2 ||
+        last == std::wstring::npos || last <= 3) {
+        Off(v, I::PickerPictures);
+        return;
+    }
+    if (FolderLookStore::Instance().Cover(picture.substr(0, last)) == picture)
+        v.title = Text(I::FolderCoverClear);
+}
 
 void FillViewMode(AppState& s, ActionView& v) {
     const Tab* tab = ActiveTab(s);
@@ -469,6 +550,11 @@ void FillIconSize(AppState& s, ActionView& v) {
 
 void PickIconSize(AppState& s, int choice) { ZoomIconSize(s, choice == 0 ? 1 : -1); }
 
+void FillAutoWall(AppState& s, ActionView& v) {
+    NeedFolder(s, v);
+    v.value = OnOff(s.appPrefs.photo_wall_auto);
+}
+
 void FillWall(AppState& s, ActionView& v) {
     const Tab* tab = ActiveTab(s);
     if (!tab) { Off(v, I::ActWhyNotFolder); return; }
@@ -560,13 +646,19 @@ constexpr const wchar_t* kNoKey = nullptr;
 // ---- P4b: Git, cloud files, drives, the toolbar's apps -----------------------
 
 void FillGit(AppState& s, ActionView& v) {
+    if (!GitPackReady()) {
+        v.enabled = false;
+        return;
+    }
     const Tab* tab = ActiveTab(s);
     if (!tab || tab->git_root.empty()) Off(v, I::AiGitNotRepo);
 }
 
 void FillCloudPin(AppState& s, ActionView& v) {
     if (!NeedSelection(s, v)) return;
-    if (!IsUnderCloudFilesRoot(ActiveTab(s)->current_path)) Off(v, I::AiCloudNotCloud);
+    const Tab& tab = *ActiveTab(s);
+    const auto paths = SelectedFullPaths(tab);
+    if (paths.size() != tab.SelectedCount() || !AreCloudFilesPaths(paths)) Off(v, I::AiCloudNotCloud);
 }
 
 // 下载并预览: one selected file that is online-only now.
@@ -825,6 +917,12 @@ constexpr Def kDefs[] = {
     {"nav.reveal", I::HintActOpenPath, I::ActDomNav, L"\xE8DA", P::None, kNoKey, CmdOpenPath, kNoRun, FillOne},
     // P4: 视图
     {"view.icon_size", I::ActIconSize, I::ActDomView, L"\xE71E", P::None, kNoKey, 0, kNoRun, FillIconSize, PickIconSize},
+    {"view.auto_wall", I::PhotoWallAuto, I::ActDomView, L"\xEB9F", P::None, kNoKey, CmdViewAutoWall, kNoRun, FillAutoWall},
+    {"folder.look", I::FolderLookMenu, I::ActDomView, L"\xE790", P::None, kNoKey, 0, kNoRun, FillFolderLook},
+    {"folder.pick_cover", I::FolderCoverPick, I::ActDomView, L"\xE8B9", P::None, kNoKey,
+     CmdFolderCoverPick, kNoRun, FillFolderCoverPicker},
+    {"folder.toggle_cover", I::FolderCoverSet, I::ActDomView, L"\xE8B9", P::None, kNoKey,
+     CmdFolderCoverFromPicture, kNoRun, FillFolderCoverToggle},
     {"view.wall", I::PhotoWall, I::ActDomView, L"\xEB9F", P::None, kNoKey, CmdViewWall, kNoRun, FillWall},
     {"view.folders_first", I::ActFoldersFirst, I::ActDomView, L"\xE8B7", P::None, kNoKey, 0, kNoRun, FillFoldersFirst},
     // P4: 标签、别名与最近
@@ -995,6 +1093,65 @@ ActionView SettingView(AppState& s, const SetDef& d, int index) {
     return v;
 }
 
+// Stable UI-thread index table for native extension commands so ActionView::id
+// never dangles and session MRU indices remain stable across selection changes.
+struct ExtActionSlot {
+    std::string identity;
+    std::unordered_map<HWND, int> window_tokens;
+};
+
+std::deque<ExtActionSlot>& ExtActionSlots() {
+    static std::deque<ExtActionSlot> slots;
+    return slots;
+}
+
+std::unordered_map<std::string, int>& ExtActionSlotMap() {
+    static std::unordered_map<std::string, int> by_identity;
+    return by_identity;
+}
+
+std::string WideToUtf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    const int count = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    if (count <= 0) return {};
+    std::string out(static_cast<size_t>(count), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        out.data(), count, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(std::string_view text) {
+    if (text.empty()) return {};
+    const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                          nullptr, 0);
+    if (count <= 0) return {};
+    std::wstring out(static_cast<size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        out.data(), count);
+    return out;
+}
+
+std::wstring ExtensionDomainForIdentity(std::string_view identity) {
+    std::string_view pkg;
+    if (identity.starts_with("native:")) {
+        const std::string_view rest = identity.substr(7);
+        const size_t colon = rest.find(':');
+        if (colon != std::string_view::npos && colon > 0) pkg = rest.substr(0, colon);
+    }
+    if (!pkg.empty()) {
+        for (size_t i = 0; i < extensions::PackageCount(); ++i) {
+            const auto* manifest = extensions::PackageManifest(i);
+            if (manifest && manifest->id == pkg) {
+                if (!manifest->name.empty()) return Utf8ToWide(manifest->name);
+                break;
+            }
+        }
+        return Utf8ToWide(pkg);
+    }
+    return Text(I::PreviewPacks);
+}
+
 } // namespace
 
 std::vector<ActionView> ListActions(AppState& s) {
@@ -1004,6 +1161,9 @@ std::vector<ActionView> ListActions(AppState& s) {
     for (int i = 0; i < kDefCount; ++i) {
         const Def& d = kDefs[i];
         if (d.command == CmdAiOrganizeHere && !AiAssistantEnabled(s)) continue;
+        // Omit absent capabilities from palette, AI and MCP discovery. Keep
+        // original indices intact: RunAction rechecks FillGit for stale rows.
+        if (d.id.starts_with("git.") && !GitPackReady()) continue;
         ActionView v;
         v.index = i;
         v.id = d.id;
@@ -1029,8 +1189,49 @@ std::vector<ActionView> ListActions(AppState& s) {
     return out;
 }
 
+void AppendExtensionActions(AppState& s, std::vector<ActionView>& views) {
+    auto& slots = ExtActionSlots();
+    auto& by_id = ExtActionSlotMap();
+    const auto rows = extensions::native::CommandRows(s);
+    views.reserve(views.size() + rows.size());
+    for (const auto& row : rows) {
+        if (row.command == 0 || row.text.empty()) continue;
+        std::string identity = WideToUtf8(row.tooltip);
+        if (identity.empty()) identity = "native:ext:" + std::to_string(row.command);
+        int slot_index = -1;
+        if (const auto it = by_id.find(identity); it != by_id.end()) {
+            slot_index = it->second;
+        } else {
+            if (slots.size() >= static_cast<size_t>(kExtActionMax)) continue;
+            slot_index = static_cast<int>(slots.size());
+            slots.push_back(ExtActionSlot{identity, {}});
+            by_id.emplace(slots.back().identity, slot_index);
+        }
+        auto& slot = slots[static_cast<size_t>(slot_index)];
+        slot.window_tokens[s.hwnd] = row.command;
+        ActionView v;
+        v.index = kExtActionBase + slot_index;
+        v.id = slot.identity;
+        v.title = row.text;
+        v.domain = ExtensionDomainForIdentity(slot.identity);
+        v.glyph = L"\xEA86";
+        v.shortcut = row.shortcut;
+        v.enabled = row.enabled;
+        v.palette = true;
+        views.push_back(std::move(v));
+    }
+}
+
 bool RunAction(AppState& s, int index, int choice) {
     if (index < 0) return false;
+    if (index >= kExtActionBase) {
+        const size_t slot = static_cast<size_t>(index - kExtActionBase);
+        auto& slots = ExtActionSlots();
+        if (slot >= slots.size()) return false;
+        const auto it = slots[slot].window_tokens.find(s.hwnd);
+        if (it == slots[slot].window_tokens.end() || it->second == 0) return false;
+        return extensions::native::HandleContributedCommand(s, it->second);
+    }
     if (index >= kDefCount) {
         const auto settings = SettingDefs();
         const size_t at = static_cast<size_t>(index - kDefCount);

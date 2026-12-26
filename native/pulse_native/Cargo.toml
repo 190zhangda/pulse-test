@@ -1,0 +1,15 @@
+[package]
+name = "pulse_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The one static library pulse.exe links: every Rust component of Pulse"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+pulse_hash = { path = "../pulse_hash" }
+pulse_archive = { path = "../pulse_archive" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1.4"

@@ -36,7 +36,16 @@ if ($actualPreviewSha -ne $recordedPreviewSha) {
     throw "Native Preview SHA-256 mismatch ($actualPreviewSha != $recordedPreviewSha)"
 }
 $sdkCompat = Get-Content -LiteralPath $sdkCompatPath -Raw | ConvertFrom-Json
-if ($sdkCompat.compatibility.pulseVersion -ne $version -or $sdkCompat.compatibility.sdkPreview -ne 3 -or $sdkCompat.archiveSha256 -ne $actualSdkSha) {
+$compat = $sdkCompat.compatibility
+if ($compat.pulseVersion -cne $version -or $compat.minHostVersion -cne $version -or
+    $compat.channel -cne 'release' -or $compat.sdkVersion -cne '1.0.0' -or
+    $compat.architecture -cne 'windows-x64' -or $compat.entrypoint -cne 'PulsePluginEntryV1' -or
+    $compat.abiVersion -isnot [long] -or $compat.abiVersion -ne 1 -or
+    $compat.sdkPreview -isnot [long] -or $compat.sdkPreview -ne 0 -or
+    $compat.acceptedPluginMarkers -isnot [array] -or $compat.acceptedPluginMarkers.Count -ne 2 -or
+    $compat.acceptedPluginMarkers[0] -isnot [long] -or $compat.acceptedPluginMarkers[0] -ne 0 -or
+    $compat.acceptedPluginMarkers[1] -isnot [long] -or $compat.acceptedPluginMarkers[1] -ne 3 -or
+    $sdkCompat.archiveSha256 -cne $actualSdkSha) {
     throw 'Native SDK compatibility metadata does not match the release version or archive digest'
 }
 & python tools/extensions/verify_sdk_bundle.py --archive $sdkArchivePath
@@ -80,15 +89,15 @@ Pulse 启动后会自动检查新版。从 1.0.51 起，点击更新提示或「
 
 使用 1.0.2 或更早版本的用户，请先从上方链接手动安装一次。自 1.0.3 起，普通版和 Windows 8.1 版分别接收适用的更新。
 
-Assets 中的 update-manifest*.json 是客户端使用的更新清单，content-*.lzms 是内容搜索增强包（Pulse 在首次使用内容搜索或重复文件查找时自动下载并校验），ai-*.lzms 是 AI 增强包（在「设置 → 增强包」安装后，Claude 等支持 MCP 的 AI 应用可以连接 Pulse），均无需手动下载。
+Assets 中的 update-manifest*.json 是客户端使用的更新清单，content-*.lzms 是内容搜索增强包（Pulse 在首次使用内容搜索或重复文件查找时自动下载并校验），ai-*.lzms 是 AI 增强包（在「设置 → 增强包」安装后，Claude 等支持 MCP 的 AI 应用可以连接 Pulse），git-*.lzms 是 Git 增强包（按需安装，需本机已安装 Git），均无需手动下载。
 
 ## 插件开发者（Native SDK）
 
-- 源码交付包：[$sdkArchiveName]($base/$sdkArchiveName)（`PULSE_SDK_PREVIEW = 3`，ABI v1，Windows x64）
+- 源码交付包：[$sdkArchiveName]($base/$sdkArchiveName)（SDK 1.0.0 正式版，``PULSE_SDK_PREVIEW = 0``，ABI v1，Windows x64）
 - SHA-256 校验文件：[$sdkShaName]($base/$sdkShaName)
 - 宿主兼容矩阵：[$sdkCompatName]($base/$sdkCompatName)
-- 开发者预览宿主包：[$previewArchiveName]($base/$previewArchiveName)
-- 预览宿主包 SHA-256：[$previewShaName]($base/$previewShaName)
+- 配套开发宿主包：[$previewArchiveName]($base/$previewArchiveName)（沿用 NativePreview 文件名，内含同版 SDK，供隔离测试使用）
+- 开发宿主包 SHA-256：[$previewShaName]($base/$previewShaName)
 "@ | Set-Content -LiteralPath $notesPath -Encoding utf8
 $existing = & gh release view $tag --repo $repository --json isDraft 2>$null
 if ($LASTEXITCODE -eq 0) {
@@ -102,10 +111,10 @@ $sdkReleaseAssets = @($sdkArchivePath, $sdkShaPath, $sdkCompatPath, $previewArch
 & gh release upload $tag --repo $repository "dist/$normal" "dist/$win81" `
     dist/update-manifest.json dist/update-manifest-win81.json @sdkReleaseAssets --clobber
 if ($LASTEXITCODE -ne 0) { throw 'Could not upload release assets; release remains a draft' }
-# Enhancement packs (content search, AI): exactly the assets the catalogs in
+# Enhancement packs: exactly the assets the catalogs in
 # both channels' pulse.exe name.
 $packAssets = @()
-foreach ($key in @('content', 'ai')) {
+foreach ($key in @('content', 'ai', 'dialog', 'git')) {
     foreach ($channel in @('windows', 'win81')) {
         $packDir = "dist/$key-pack-$channel"
         & "$PSScriptRoot/check_content_pack.ps1" -Key $key -PackDir $packDir
@@ -117,7 +126,8 @@ foreach ($key in @('content', 'ai')) {
 & gh release upload $tag --repo $repository @packAssets --clobber
 if ($LASTEXITCODE -ne 0) { throw 'Could not upload the enhancement packs; release remains a draft' }
 $uploaded = (& gh release view $tag --repo $repository --json assets | ConvertFrom-Json).assets
-foreach ($path in ($packAssets + $sdkReleaseAssets)) {
+$clientAssets = @("dist/$normal", "dist/$win81", 'dist/update-manifest.json', 'dist/update-manifest-win81.json')
+foreach ($path in ($clientAssets + $packAssets + $sdkReleaseAssets)) {
     $item = Get-Item -LiteralPath $path
     $match = @($uploaded | Where-Object { $_.name -eq $item.Name -and $_.size -eq $item.Length })
     if ($match.Count -ne 1) { throw "Release asset missing after upload: $($item.Name)" }

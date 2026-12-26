@@ -1,11 +1,14 @@
 """Development CLI for the public Pulse extension contract (Python stdlib only)."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -562,14 +565,22 @@ def test_package(
             validate_bytes(pulse, manifest_bytes)
             manifest = decode_json(manifest_bytes)
             checks.extend(["archiveIntegrity", "offlineValidation" if pulse is None else "hostValidation"])
-            if snapshot.files:
+            if snapshot.files or getattr(snapshot, "assets", None):
                 extracted_temp = Path(tempfile.mkdtemp(prefix="tmp_ext_test_", dir=str(temp_stage_parent) if temp_stage_parent else None))
                 manifest_path = extracted_temp / "manifest.json"
                 manifest_path.write_bytes(manifest_bytes)
-                for fname, fbytes in snapshot.files.items():
+                for fname, fbytes in (snapshot.files or {}).items():
                     (extracted_temp / fname).write_bytes(fbytes)
-                library_path = extracted_temp / manifest["native"]["library"]
-                package_dir_for_harness = extracted_temp
+                for rel_path, abytes in (getattr(snapshot, "assets", None) or {}).items():
+                    target = extracted_temp / Path(*rel_path.split("/"))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(abytes)
+                if snapshot.files and isinstance(manifest.get("native"), dict):
+                    library_path = extracted_temp / manifest["native"]["library"]
+                    package_dir_for_harness = extracted_temp
+                else:
+                    library_path = None
+                    package_dir_for_harness = None
             else:
                 manifest_path = None
                 library_path = None
@@ -668,6 +679,277 @@ def test_package(
             shutil.rmtree(extracted_temp, ignore_errors=True)
 
 
+MAX_ICON_ASSET_BYTES = 128 * 1024
+MAX_WALLPAPER_ASSET_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_VISUAL_ASSETS_BYTES = 64 * 1024 * 1024
+MAX_VISUAL_ASSET_FILES = 512
+MAX_V3_MEMBERS = 2 + 64 + MAX_VISUAL_ASSET_FILES
+MAX_V3_METADATA_BYTES = 65536
+
+
+class AssetPackageSnapshot:
+    def __init__(self, metadata, manifest_bytes, binary_bytes=None, files=None, assets=None):
+        self.metadata = metadata
+        self.manifest_bytes = manifest_bytes
+        self.binary_bytes = binary_bytes
+        self.files = files
+        self.assets = assets or {}
+
+
+def _v3_metadata_for(data, manifest, asset_manifest):
+    native = package_store.native_declaration(manifest)
+    metadata = {
+        "format": "pulse-extension-local",
+        "formatVersion": 3,
+        "apiVersion": manifest["apiVersion"],
+        "id": manifest["id"],
+        "manifestSha256": hashlib.sha256(data).hexdigest(),
+        "assets": asset_manifest,
+    }
+    if native:
+        metadata["native"] = {"library": native["library"], "sha256": native["sha256"]}
+        if native.get("files"):
+            metadata["native"]["files"] = native["files"]
+    return metadata
+
+
+def _read_safe_visual_assets(source_dir, manifest):
+    declared = offline_manifest.collect_manifest_assets(manifest)
+    if not declared:
+        return {}, []
+    if len(declared) > MAX_VISUAL_ASSET_FILES:
+        raise Failure("invalid_assets", f"Package declares more than {MAX_VISUAL_ASSET_FILES} visual asset files.", 2)
+    source_dir = Path(os.path.abspath(source_dir))
+    for ancestor in (source_dir, *source_dir.parents):
+        package_store.ordinary(ancestor)
+    if not source_dir.is_dir():
+        raise Failure("invalid_assets", "Package asset root directory does not exist.", 2)
+    resolved_root = source_dir.resolve()
+    assets = {}
+    asset_manifest = []
+    seen_lower = set()
+    total_bytes = 0
+    for rel_path, kind in declared:
+        allowed_exts = (
+            offline_manifest.ICON_ASSET_EXTENSIONS if kind == "icon"
+            else offline_manifest.WALLPAPER_ASSET_EXTENSIONS
+        )
+        max_bytes = MAX_ICON_ASSET_BYTES if kind == "icon" else MAX_WALLPAPER_ASSET_BYTES
+        if not offline_manifest.is_safe_asset_rel_path(rel_path, allowed_exts):
+            raise Failure("invalid_assets", f"Unsafe or disallowed visual asset path: {rel_path}", 2)
+        lowered = rel_path.lower()
+        if lowered in seen_lower:
+            raise Failure("invalid_assets", f"Case-insensitive duplicate visual asset path: {rel_path}", 2)
+        seen_lower.add(lowered)
+        parts = rel_path.split("/")
+        cur = source_dir
+        for segment in parts[:-1]:
+            cur = cur / segment
+            package_store.ordinary(cur)
+            if not cur.is_dir():
+                raise Failure("invalid_assets", f"Asset directory is missing: {rel_path}", 2)
+        target = cur / parts[-1]
+        package_store.ordinary(target)
+        if not target.is_file():
+            raise Failure("invalid_assets", f"Referenced visual asset file was not found: {rel_path}", 2)
+        try:
+            target.resolve().relative_to(resolved_root)
+        except ValueError as exc:
+            raise Failure("invalid_assets", f"Asset path escapes package root: {rel_path}", 2) from exc
+        data = package_store.read_bytes(target, max_bytes)
+        if not data:
+            raise Failure("invalid_assets", f"Visual asset file must not be empty: {rel_path}", 2)
+        total_bytes += len(data)
+        if total_bytes > MAX_TOTAL_VISUAL_ASSETS_BYTES:
+            raise Failure("invalid_assets", "Total visual assets exceed the 64 MiB limit.", 2)
+        assets[rel_path] = data
+        asset_manifest.append({"path": rel_path, "sha256": hashlib.sha256(data).hexdigest()})
+    return assets, asset_manifest
+
+
+def _bounded_v3_zip_directory(raw):
+    end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
+    if end < 0 or end + 22 > len(raw) or raw[:4] != b"PK\x03\x04":
+        raise ValueError("Package has no supported ZIP directory")
+    _, disk, directory_disk, disk_count, count, size, offset, comment = struct.unpack_from("<4s4H2IH", raw, end)
+    if (disk or directory_disk or not 2 <= count <= MAX_V3_MEMBERS or disk_count != count or
+            size > 262144 or offset + size != end or end + 22 + comment != len(raw)):
+        raise ValueError("Package requires a bounded single-disk, non-ZIP64 directory")
+
+
+def _looks_like_v3_asset_archive(raw):
+    try:
+        if len(raw) > native_archive.MAX_ARCHIVE_BYTES:
+            return False
+        _bounded_v3_zip_directory(raw)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            if "package.json" not in archive.namelist():
+                return False
+            meta_bytes = native_archive.read_member(archive, archive.getinfo("package.json"), MAX_V3_METADATA_BYTES)
+            meta = package_store.strict_json(meta_bytes)
+            return isinstance(meta, dict) and meta.get("formatVersion") == 3
+    except Exception:
+        return False
+
+
+def _parse_v3_archive(raw):
+    if len(raw) > native_archive.MAX_ARCHIVE_BYTES:
+        raise ValueError("Package archive exceeds the archive size limit")
+    _bounded_v3_zip_directory(raw)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        infos = archive.infolist()
+        names = [item.filename for item in infos]
+        if not 2 <= len(infos) <= MAX_V3_MEMBERS or len({name.lower() for name in names}) != len(names):
+            raise ValueError("Package has duplicate or excessive members")
+        for info in infos:
+            kind = stat.S_IFMT(info.external_attr >> 16)
+            if (info.is_dir() or kind not in (0, stat.S_IFREG) or info.external_attr & 0x10 or
+                    info.flag_bits & (1 | 0x40) or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or
+                    "\\" in info.filename or ":" in info.filename or ".." in info.filename or
+                    info.filename.startswith("/") or info.filename.endswith("/") or "//" in info.filename or
+                    info.filename != info.orig_filename or len(info.filename.encode("utf-8")) > 256):
+                raise ValueError("Package members must be unencrypted regular files with safe relative paths")
+        if "manifest.json" not in names or "package.json" not in names:
+            raise ValueError("Package must contain manifest.json and package.json")
+        data = native_archive.read_member(archive, archive.getinfo("manifest.json"), native_archive.MAX_MANIFEST_BYTES)
+        manifest = package_store.strict_json(data)
+        metadata = package_store.strict_json(
+            native_archive.read_member(archive, archive.getinfo("package.json"), MAX_V3_METADATA_BYTES)
+        )
+        if (not isinstance(manifest, dict) or type(manifest.get("apiVersion")) is not int or
+                not isinstance(manifest.get("id"), str) or not isinstance(metadata, dict) or
+                metadata.get("formatVersion") != 3 or type(metadata.get("apiVersion")) is not int):
+            raise ValueError("Invalid v3 package identity metadata")
+        declared_assets = offline_manifest.collect_manifest_assets(manifest)
+        if not declared_assets or len(declared_assets) > MAX_VISUAL_ASSET_FILES:
+            raise ValueError("v3 archive requires 1-512 declared visual assets")
+        raw_assets_meta = metadata.get("assets")
+        if not isinstance(raw_assets_meta, list) or len(raw_assets_meta) != len(declared_assets):
+            raise ValueError("Package asset manifest does not match declared visual assets")
+        expected_hashes = {}
+        for entry in raw_assets_meta:
+            if (not isinstance(entry, dict) or set(entry.keys()) != {"path", "sha256"} or
+                    not isinstance(entry["path"], str) or not package_store.digest(entry["sha256"])):
+                raise ValueError("Malformed package asset hash entry")
+            expected_hashes[entry["path"]] = entry["sha256"]
+        declared_map = dict(declared_assets)
+        if set(expected_hashes.keys()) != set(declared_map.keys()):
+            raise ValueError("Package asset hash set does not match manifest references")
+        expected_asset_list = [{"path": p, "sha256": expected_hashes[p]} for p, _ in declared_assets]
+        native = package_store.native_declaration(manifest)
+        native_names = set(package_store.native_files(native)) if native else set()
+        expected_names = {"manifest.json", "package.json"} | native_names | set(declared_map.keys())
+        if set(names) != expected_names or metadata != _v3_metadata_for(data, manifest, expected_asset_list):
+            raise ValueError("Package metadata, manifest digest or exact member set does not match")
+        files = None
+        binary = None
+        if native:
+            files = {}
+            total_native = 0
+            for name in package_store.native_files(native):
+                files[name] = native_archive.read_member(
+                    archive, archive.getinfo(name),
+                    min(package_store.MAX_NATIVE_BYTES, package_store.MAX_PACKAGE_BYTES - total_native),
+                )
+                total_native += len(files[name])
+            package_store.validate_native_files(native, files)
+            binary = files[native["library"]]
+        assets = {}
+        total_assets = 0
+        for rel_path, kind in declared_assets:
+            allowed_exts = (
+                offline_manifest.ICON_ASSET_EXTENSIONS if kind == "icon"
+                else offline_manifest.WALLPAPER_ASSET_EXTENSIONS
+            )
+            max_bytes = MAX_ICON_ASSET_BYTES if kind == "icon" else MAX_WALLPAPER_ASSET_BYTES
+            if not offline_manifest.is_safe_asset_rel_path(rel_path, allowed_exts):
+                raise ValueError("Unsafe visual asset path in package archive")
+            content = native_archive.read_member(archive, archive.getinfo(rel_path), max_bytes)
+            if not content:
+                raise ValueError("Visual asset entry must not be empty")
+            total_assets += len(content)
+            if total_assets > MAX_TOTAL_VISUAL_ASSETS_BYTES:
+                raise ValueError("Package visual assets exceed the 64 MiB limit")
+            if hashlib.sha256(content).hexdigest() != expected_hashes[rel_path]:
+                raise ValueError("Visual asset content does not match its SHA-256: " + rel_path)
+            assets[rel_path] = content
+        return AssetPackageSnapshot(metadata, data, binary, files, assets)
+
+
+def _write_v3_archive(stream, metadata, manifest_bytes, native_files_map, asset_bytes_map):
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=False) as archive:
+        archive.writestr("manifest.json", manifest_bytes)
+        archive.writestr("package.json", json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+        for name, content in (native_files_map or {}).items():
+            archive.writestr(name, content)
+        for rel_path, content in asset_bytes_map.items():
+            archive.writestr(rel_path, content)
+
+
+def _atomic_write_file(target, data):
+    package_store.ordinary(target)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".asset-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(50):
+            try:
+                os.replace(temporary, target)
+                temporary = None
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 49:
+                    raise
+                time.sleep(0.01)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _publish_store_visual_assets(store, revision_sha, asset_bytes, asset_manifest):
+    if not asset_bytes:
+        return
+    with package_store.locked(store, create=True) as root:
+        packages_dir = root / "packages"
+        package_store.ordinary(packages_dir)
+        packages_dir.mkdir(exist_ok=True)
+        pkg_dir = packages_dir / revision_sha
+        package_store.ordinary(pkg_dir)
+        pkg_dir.mkdir(exist_ok=True)
+        resolved_pkg = pkg_dir.resolve()
+        for rel_path, content in asset_bytes.items():
+            if not offline_manifest.is_safe_asset_rel_path(rel_path, offline_manifest.ALL_VISUAL_ASSET_EXTENSIONS):
+                raise Failure("invalid_assets", f"Unsafe visual asset path during install: {rel_path}", 2)
+            parts = rel_path.split("/")
+            cur = pkg_dir
+            for segment in parts[:-1]:
+                cur = cur / segment
+                package_store.ordinary(cur)
+                cur.mkdir(exist_ok=True)
+                package_store.ordinary(cur)
+            target = cur / parts[-1]
+            try:
+                target.resolve().relative_to(resolved_pkg)
+            except ValueError as exc:
+                raise Failure("invalid_assets", f"Visual asset escapes package store directory: {rel_path}", 2) from exc
+            _atomic_write_file(target, content)
+        versions_dir = root / "versions"
+        package_store.ordinary(versions_dir)
+        versions_dir.mkdir(exist_ok=True)
+        assets_doc = {
+            "formatVersion": 1,
+            "manifestSha256": revision_sha,
+            "assets": asset_manifest,
+        }
+        assets_doc_bytes = (json.dumps(assets_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(assets_doc_bytes) > 65536:
+            raise Failure("invalid_assets", "Visual assets hash manifest exceeds 64 KiB.", 2)
+        _atomic_write_file(versions_dir / (revision_sha + ".assets.json"), assets_doc_bytes)
+
+
 def read_package(path):
     """Verify the local archive structure and manifest digest; does not install it."""
     snapshot = read_package_snapshot(path)
@@ -675,7 +957,13 @@ def read_package(path):
 
 
 def read_package_snapshot(path):
-    return native_archive.read(path)
+    raw = package_store.read_bytes(Path(path), native_archive.MAX_ARCHIVE_BYTES)
+    try:
+        return native_archive.parse(raw)
+    except ValueError:
+        if _looks_like_v3_asset_archive(raw):
+            return _parse_v3_archive(raw)
+        raise
 
 
 def verify_package(path):
@@ -703,6 +991,8 @@ def verify_archive(pulse, path, signature_path=None, policy_path=None):
                   "nativeExecutionConsentRequired": snapshot.binary_bytes is not None,
                   "nativeFileConfirmationRequired": any(value in command_capabilities for value in
                       ("files.copySelectionToOtherPane", "files.moveSelectionToOtherPane", "workflow.run"))}}
+    if getattr(snapshot, "assets", None):
+        result["assetCount"] = len(snapshot.assets)
     if snapshot.binary_bytes is not None:
         pe_info = offline_manifest.inspect_pe64_binary(snapshot.binary_bytes)
         result["nativeBinary"] = {
@@ -725,13 +1015,24 @@ def pack_package(pulse, path, output):
     native = package_store.native_declaration(manifest)
     files = package_store.read_native_files(path.parent, native) if native else None
     binary = files[native["library"]] if native else None
-    metadata = native_archive.metadata_for(data, manifest)
-    snapshot = native_archive.PackageSnapshot(metadata, data, binary, files)
+    asset_bytes, asset_manifest = _read_safe_visual_assets(path.parent, manifest)
+    if asset_bytes:
+        reserved_names = {"manifest.json", "package.json"} | {n.lower() for n in (files or {})}
+        for rel_path in asset_bytes:
+            if rel_path.lower() in reserved_names:
+                raise Failure("invalid_assets", f"Visual asset path collides with reserved or native file: {rel_path}", 2)
+        metadata = _v3_metadata_for(data, manifest, asset_manifest)
+    else:
+        metadata = native_archive.metadata_for(data, manifest)
+        snapshot = native_archive.PackageSnapshot(metadata, data, binary, files)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
-            native_archive.write(stream, snapshot)
+            if asset_bytes:
+                _write_v3_archive(stream, metadata, data, files, asset_bytes)
+            else:
+                native_archive.write(stream, snapshot)
             stream.flush()
             os.fsync(stream.fileno())
         verify_package(temporary)
@@ -892,6 +1193,43 @@ def doctor(pulse, check_toolchain=False, manifest_path=None, sdk_root=None):
             "pathsIncluded": False, "environmentIncluded": False}
 
 
+def develop_manifest(pulse, manifest, profile):
+    """Run the isolated manifest-reload mode of a host that advertises it."""
+    if manifest.suffix.lower() != ".json":
+        raise Failure("usage", "--profile requires a manifest JSON file. Use --data-dir for a native project.", 2)
+    api = host_call(pulse, "--extension-api")
+    if "isolatedDevReload" not in api.get("developerFeatures", []):
+        raise Failure("dev_unsupported", "This host does not support isolated manifest reload.")
+    validated(pulse, manifest)
+    try:
+        profile.mkdir(exist_ok=False)
+    except FileExistsError as exc:
+        raise Failure("destination_exists", "The development profile must be a new directory.", 2) from exc
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PULSE_")}
+    env["PULSE_TEST_DATA_DIR"] = str(profile)
+    log_path = profile / "extension-dev-process.log"
+    diagnostic = profile / "extension-dev-status.json"
+    stopped = False
+    with log_path.open("xb") as log:
+        child = subprocess.Popen([str(pulse), "--test-instance", "--extension-dev", str(manifest)],
+                                 shell=False, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            code = child.wait()
+        except KeyboardInterrupt:
+            stopped = True
+            child.terminate()
+            try:
+                code = child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                code = child.wait()
+    result = dict(profile=str(profile), diagnostic=str(diagnostic), processLog=str(log_path),
+                  stoppedByUser=stopped, reloadVerified=False, exitCode=code)
+    if code and not stopped:
+        raise Failure("dev_process_failed", "The isolated manifest host failed.", **result)
+    return result
+
+
 def develop(pulse, project, emit=None, **options):
     """Build, stage and (re)launch an isolated host with the plugin opened; see native_dev."""
     import native_dev
@@ -903,28 +1241,43 @@ def install_archive(pulse, archive, store, accept_capabilities, signature_path=N
     signature_bytes = package_store.read_bytes(signature_path, 16384) if signature_path else None
     rotation_bytes = package_store.read_bytes(rotation_path, 16384) if rotation_path else None
     if archive.suffix.lower() == ".json":
-        data, _ = checked_snapshot(pulse, archive)
-        return package_store.install(
+        data, manifest = checked_snapshot(pulse, archive)
+        asset_bytes, asset_manifest = _read_safe_visual_assets(archive.parent, manifest)
+        result = package_store.install(
             store, data, accept_capabilities, signature_bytes,
             source_dir=archive.parent, allow_native=allow_native,
             rotation=rotation_bytes, allow_publisher_change=allow_publisher_change,
         )
+        if asset_bytes:
+            _publish_store_visual_assets(store, hashlib.sha256(data).hexdigest(), asset_bytes, asset_manifest)
+        return result
     try:
         snapshot = read_package_snapshot(archive)
         data = snapshot.manifest_bytes
     except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile, NotImplementedError, zlib.error, package_store.StoreError) as exc:
         raise Failure("invalid_archive", str(exc), 2) from exc
     validate_bytes(pulse, data)
-    return package_store.install(
+    result = package_store.install(
         store, data, accept_capabilities, signature_bytes,
         allow_native=allow_native, binary_data=snapshot.binary_bytes, file_data=snapshot.files,
         rotation=rotation_bytes, allow_publisher_change=allow_publisher_change,
     )
+    if getattr(snapshot, "assets", None):
+        _publish_store_visual_assets(store, hashlib.sha256(data).hexdigest(), snapshot.assets, snapshot.metadata["assets"])
+    return result
 
 
-def author_native_manifest(pulse, manifest_path, library, output, files=()):
+# MAJOR.MINOR.PATCH with an optional prerelease tag for test builds ("1.0.23-dev.2"). The store
+# orders a prerelease below its release, so a test build is offered the release once it ships.
+PACKAGE_VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})"
+                                r"(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$")
+
+
+def author_native_manifest(pulse, manifest_path, library, output, files=(), version=None):
     if os.path.lexists(output):
         raise Failure("destination_exists", "Manifest output already exists.", 2)
+    if version is not None and (len(version) > 64 or not PACKAGE_VERSION_RE.fullmatch(version)):
+        raise Failure("invalid_version", "Version must be MAJOR.MINOR.PATCH, optionally with a prerelease tag such as -dev.1.", 2)
     if library.parent != output.parent:
         raise Failure("native_library_location", "The output manifest must share its directory with the DLL.", 2)
     for ancestor in (library.parent, *library.parent.parents):
@@ -933,6 +1286,12 @@ def author_native_manifest(pulse, manifest_path, library, output, files=()):
     data = package_store.read_bytes(library, package_store.MAX_NATIVE_BYTES)
     sha = package_store.validate_native_binary(data)
     manifest["native"] = {"version": 1, "architecture": "windows-x64", "library": library.name, "sha256": sha}
+    if version is not None:
+        # Signed with the manifest: the store compares it with the catalog for builds it does not list.
+        showcase = manifest.setdefault("showcase", {})
+        if not isinstance(showcase, dict):
+            raise Failure("invalid_manifest", "Manifest showcase must be a JSON object.", 2)
+        showcase["version"] = version
     if files:
         manifest["native"]["files"] = []
         for path in files:
@@ -1223,7 +1582,7 @@ def main(argv=None):
     machine = "--json" in argv
     explicit_pulse = any(item == "--pulse" or item.startswith("--pulse=") for item in argv)
     command = next((item for item in argv if item in (
-        "inspect-sdk", "compare-sdk", "validate", "init", "new", "build", "test", "pack", "verify",
+        "inspect-sdk", "capabilities", "compare-sdk", "validate", "init", "new", "build", "test", "pack", "verify",
         "doctor", "dev", "install", "list", "enable", "disable", "rollback", "uninstall",
         "gc", "run", "stop-host", "native-manifest", "strings"
     )), None)
@@ -1233,6 +1592,11 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inspect-sdk")
+    capabilities = commands.add_parser("capabilities", help="Browse native SDK services and C++ workflows offline")
+    capabilities.add_argument("--sdk-root", type=Path, default=ROOT, help="Repository or extracted SDK root")
+    filters = capabilities.add_mutually_exclusive_group()
+    filters.add_argument("--interface", help="Exact service name, e.g. pulse.actions")
+    filters.add_argument("--keyword", "--query", help="Search services, operations, stability tiers, headers and workflows")
     compare_sdk = commands.add_parser("compare-sdk")
     compare_sdk.add_argument("baseline", type=Path)
     compare_sdk.add_argument("--require-identical", action="store_true")
@@ -1245,6 +1609,7 @@ def main(argv=None):
     native_manifest.add_argument("--library", required=True)
     native_manifest.add_argument("--output", required=True)
     native_manifest.add_argument("--file", action="append", default=[], help="Additional same-directory file; repeat for each dependency or resource")
+    native_manifest.add_argument("--version", help="Package version recorded as showcase.version, e.g. 1.0.23 or 1.0.23-dev.1 for a test build")
     install = commands.add_parser("install")
     install.add_argument("path")
     install.add_argument("--store")
@@ -1306,6 +1671,7 @@ def main(argv=None):
     verify.add_argument("--policy", type=Path)
     dev = commands.add_parser("dev", help="Build, stage and launch an isolated Pulse with the plugin open; rerun to reload")
     dev.add_argument("project")
+    dev.add_argument("--profile", type=Path, help="New isolated profile for a JSON manifest on a compatible host")
     dev.add_argument("--config", choices=BUILD_CONFIGS, default="Debug")
     dev.add_argument("--data-dir", help="Host test data folder; default PROJECT/.pulse-dev/data, reused between runs")
     dev.add_argument("--fresh", action="store_true", help="Start from a new empty data folder")
@@ -1340,6 +1706,12 @@ def main(argv=None):
             args.store = args.store or str(package_store.default_root())
         if command == "inspect-sdk":
             payload = {"api": host_call(args.pulse, "--extension-api")}
+        elif command == "capabilities":
+            try:
+                payload = {"capabilities": template_catalog.capabilities(
+                    args.sdk_root, interface=args.interface, keyword=args.keyword)}
+            except (OSError, ValueError) as exc:
+                raise Failure("invalid_capabilities", str(exc), 2) from exc
         elif command == "compare-sdk":
             try:
                 baseline = contract_compat.load(package_store.read_bytes(args.baseline.absolute(), contract_compat.MAX_BYTES))
@@ -1393,6 +1765,11 @@ def main(argv=None):
                 manifest_path=args.manifest,
                 sdk_root=args.sdk_root,
             )}
+        elif command == "dev" and args.profile is not None:
+            if args.data_dir or args.fresh or args.watch or args.no_open or args.file:
+                raise Failure("usage", "Manifest --profile cannot be combined with native project options.", 2)
+            payload = {"dev": develop_manifest(args.pulse, Path(os.path.abspath(args.project)),
+                                               Path(os.path.abspath(args.profile)))}
         elif command == "dev":
             def emit(event, **fields):
                 if machine:
@@ -1428,7 +1805,7 @@ def main(argv=None):
             )}
         elif command == "native-manifest":
             payload = {"nativeManifest": author_native_manifest(validation_host, Path(os.path.abspath(args.path)),
-                Path(os.path.abspath(args.library)), Path(os.path.abspath(args.output)), args.file)}
+                Path(os.path.abspath(args.library)), Path(os.path.abspath(args.output)), args.file, args.version)}
         elif command == "list":
             payload = {"registry": package_store.listing(Path(os.path.abspath(args.store)))}
         elif command == "gc":

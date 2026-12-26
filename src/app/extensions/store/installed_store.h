@@ -11,6 +11,7 @@
 namespace pulse::extensions::store {
 struct InstalledEntry {
     std::string id, revision, previous_revision, publisher_id, name;
+    std::string version; // Signed manifest showcase.version of the active revision; empty when absent.
     std::vector<std::string> resources;
     bool native_code = false, enabled = false;
     std::string error; // Metadata/signature failure; row is still removable.
@@ -60,6 +61,7 @@ struct InstalledStoreServiceSnapshot {
     uint64_t generation = 0;
     InstalledStorePhase phase = InstalledStorePhase::Idle;
     std::shared_ptr<const InstalledSnapshot> installed;
+    bool installed_current = false;
     std::shared_ptr<const StoreChangeReview> review;
     std::optional<std::string> purged_package_id;
     std::string error;

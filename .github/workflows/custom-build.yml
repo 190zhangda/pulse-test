@@ -28,11 +28,12 @@ jobs:
             -DPULSE_WITH_SELFTEST=OFF ^
             -DPULSE_WITH_TEST_HOOKS=OFF ^
             -DPULSE_WITH_LUMATEXT=ON ^
+            -DLUMATEXT_SOURCE_DIR= ^
             -DPULSE_WIN81_CANDIDATE=OFF ^
             -DPULSE_RELEASE_SYMBOLS=OFF ^
             -DPULSE_WITH_IPO=OFF ^
             -DPULSE_UPDATE_MANIFEST_URL=https://example.invalid/pulse-custom/update-manifest.json ^
-            -DPULSE_UPDATE_PUBLIC_KEY_HEX=047ab7e12639110225de874db1f93639a3bb1d7612d9959aa6ea342303a1714a2e669cd8428cdf87b72c7c32d2d33e892347f38475ed1fbaf1a3aa095b22d2b521
+            -DPULSE_UPDATE_PUBLIC_KEY_HEX=0413043b71bf40ce8fcb436e553c11f63d561f45ce53f7698397aeb08cae7e2f40ec6b865825bd05d3bb68193718c694f5b390f9ff5c01b48e3cdc3e6cbfb2c7d9
 
       - name: Build
         shell: cmd

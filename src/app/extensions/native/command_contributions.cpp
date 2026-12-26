@@ -1,5 +1,7 @@
 #include "command_contributions.h"
 #include "commands_adapter.h"
+#include "context_menu_hook.h"
+#include "menu_tree.h"
 #include "session.h"
 #include "settings_pages_adapter.h"
 #include "settings_pages_host.h"
@@ -18,10 +20,13 @@
 #include "../../../ui/settings_page_ids.h"
 #include "../../../ui/store_icons.h"
 #include "../../../common/localization.h"
+#include "../../../common/runtime_log.h"
 #include "../../app_runtime.h"
+#include "../../keymap.h"
 #include "../../actions/action_registry.h"
 #include "vfs_adapter_host.h"
 #include "../vfs_path.h"
+#include <atomic>
 #include <filesystem>
 #include <set>
 #include <stdexcept>
@@ -31,13 +36,45 @@ namespace {
 constexpr int kSettingsCommand = 0x41000000;
 constexpr std::string_view kDesktopAiCommand = "native:pulse.desktop:desktop-ai-organize";
 constexpr std::wstring_view kDesktopAiCommandWide = L"native:pulse.desktop:desktop-ai-organize";
+std::atomic<HWND> g_last_command_owner{nullptr};
+
 bool CommandVisible(AppState& owner, std::string_view identity) {
     return identity != kDesktopAiCommand || AiAssistantEnabled(owner);
 }
-bool InvokeLiveShortcut(AppState& owner, uint32_t key, uint32_t modifiers) {
+
+app::KeyChord ChordFromCommandKey(uint32_t key, uint32_t modifiers) noexcept {
+    if (key == 0 || key > 0xFFFFu) return {};
+    uint8_t mods = 0;
+    if (modifiers & PULSE_COMMAND_CTRL) mods |= app::kKeyCtrl;
+    if (modifiers & PULSE_COMMAND_SHIFT) mods |= app::kKeyShift;
+    if (modifiers & PULSE_COMMAND_ALT) mods |= app::kKeyAlt;
+    return app::KeyChord{mods, static_cast<uint16_t>(key)};
+}
+
+app::KeyChord EffectiveCommandChord(std::string_view identity, uint32_t default_key, uint32_t default_modifiers) {
+    const app::KeyChord def = ChordFromCommandKey(default_key, default_modifiers);
+    return app::ActiveKeymap().EffectiveExtensionChord(identity, def);
+}
+
+// Startup and preview packages can already be active even if no command
+// scan has run. Reuse their existing attachment, including windowless apps,
+// instead of re-opening the package and losing its pending callbacks.
+void PrepareContributors(AppState& owner) {
+    for (size_t package = 0; package < PackageCount(); ++package) {
+        const auto* manifest = PackageManifest(package);
+        if (!manifest || !manifest->native || manifest->command_contributions_declared) continue;
+        EnsureCommandPackageStarted(owner, package);
+    }
+    RefreshThumbnailPackages(owner.hwnd);
+}
+
+bool InvokeLiveShortcut(AppState& owner, app::KeyChord pressed) {
     for (const auto& info : CommandsAdapter::Entries(owner.hwnd)) {
-        if (info.enabled && info.key == key && info.modifiers == modifiers && CommandVisible(owner, info.identity))
+        if (!info.enabled || !CommandVisible(owner, info.identity)) continue;
+        const app::KeyChord effective = EffectiveCommandChord(info.identity, info.key, info.modifiers);
+        if (!effective.empty() && effective == pressed) {
             return CommandsAdapter::Invoke(owner.hwnd, info.token);
+        }
     }
     return false;
 }
@@ -114,7 +151,8 @@ CommandSelection CaptureWindowCommandSelection(AppState& owner) {
     CommandSelection selection;
     const auto* tab = ActiveTab(owner);
     if (!tab || tab->loading || !tab->snapshot || tab->snapshot_path != tab->current_path) return selection;
-    if (tab->content_results || tab->search_entries || !std::filesystem::path(tab->current_path).is_absolute())
+    if (tab->content_results || tab->search_entries ||
+        (!std::filesystem::path(tab->current_path).is_absolute() && !vfs::IsVfsPath(tab->current_path)))
         return selection;
     if (tab->SelectedCount() > 4096) return selection;
     if (!TryUtf8(tab->current_path, selection.directory)) return {};
@@ -126,7 +164,7 @@ CommandSelection CaptureWindowCommandSelection(AppState& owner) {
         if (index < 0 || static_cast<size_t>(index) >= tab->EntryCount() || !tab->IsSelected(index)) return {};
         const auto& entry = tab->EntryAt(static_cast<size_t>(index));
         const auto full_path = EntryFullPath(*tab, index);
-        if (!std::filesystem::path(full_path).is_absolute()) return {};
+        if (!std::filesystem::path(full_path).is_absolute() && !vfs::IsVfsPath(full_path)) return {};
         CommandSelectionEntry item;
         item.directory = entry.is_dir;
         if (!TryUtf8(full_path, item.path) || !TryUtf8(entry.name, item.name)) return {};
@@ -151,9 +189,11 @@ void MigrateSevenZipHiddenCommands(AppState& owner, const std::string& package, 
     if (!owner.isolatedTest) owner.ctxMenuPrefs.Save();
 }
 std::vector<CommandInfo> AllCommandEntries(AppState& owner, bool* waiting_for_seven_zip = nullptr,
-                                          std::string_view only_package = {}) {
+                                          std::string_view only_package = {},
+                                          bool include_dynamic_menu_hooks = false) {
+    if (owner.hwnd) g_last_command_owner.store(owner.hwnd, std::memory_order_release);
     if (waiting_for_seven_zip) *waiting_for_seven_zip = false;
-    PrepareCommandPackages(owner);
+    PrepareContributors(owner);
     WarmCommandProjectionCache(owner);
     WarmSevenZipMenuPreferences(owner);
     auto live = CommandsAdapter::Entries(owner.hwnd);
@@ -168,7 +208,8 @@ std::vector<CommandInfo> AllCommandEntries(AppState& owner, bool* waiting_for_se
         if (!manifest || !manifest->native || !PackageEnabled(pkg)) continue;
         if (!only_package.empty() && manifest->id != only_package) continue;
         const bool loaded = PackageSessionLoaded(owner.hwnd, pkg);
-        if (!loaded) {
+        // These titles and eligibility depend on the current compression settings.
+        if (!loaded && !(manifest->id == "pulse.7zip" && manifest->command_contributions_declared)) {
             if (const auto cached = command_projection::Lookup(
                     manifest->id, ProjectionRevision(*manifest), language_tag)) {
                 if (!selection_captured) {
@@ -226,12 +267,32 @@ std::vector<CommandInfo> AllCommandEntries(AppState& owner, bool* waiting_for_se
         if (!used[i] && (only_package.empty() || live[i].package == only_package))
             result.push_back(std::move(live[i]));
     }
+    if (include_dynamic_menu_hooks && ContextMenuHookRegistry::Instance().HasProviders(owner.hwnd, only_package)) {
+        if (!selection_captured) {
+            selection = CaptureWindowCommandSelection(owner);
+            selection_captured = true;
+        }
+        const auto hook_result = ContextMenuHookRegistry::Instance().Query(
+            owner.hwnd, selection, only_package, kDefaultMenuHookTimeoutMs);
+        for (const auto& timeout : hook_result.timed_out_providers) {
+            diagnostics::runtime::TextEvent(
+                "native_extension_menu_hook_timeout",
+                {{"package_id", Wide(timeout.package_id)}},
+                {{"elapsed_ms", timeout.elapsed_ms},
+                 {"consecutive_timeouts", static_cast<uint64_t>(timeout.consecutive_timeouts)},
+                 {"circuit_tripped", timeout.circuit_tripped ? 1ULL : 0ULL},
+                 {"skipped_busy", timeout.skipped_busy ? 1ULL : 0ULL}},
+                diagnostics::runtime::Level::Warning);
+        }
+        ApplyMenuHookResult(result, hook_result, selection.valid);
+    }
     std::erase_if(result, [&owner](const CommandInfo& info) { return !CommandVisible(owner, info.identity); });
     return result;
 }
 ui::FluentMenuItem Row(const CommandInfo& info) {
     ui::FluentMenuItem row;
     row.command = info.token; row.text = Wide(info.title); row.tooltip = Wide(info.identity);
+    if (info.identity.starts_with("native:")) row.placement_key = Wide(info.identity);
     row.enabled = info.enabled;
     if (ui::IsCustomExtensionIcon(info.icon)) {
         row.custom_icon = info.icon;
@@ -242,15 +303,99 @@ ui::FluentMenuItem Row(const CommandInfo& info) {
         (info.package == "pulse.7zip" && (info.identity.ends_with(":extract") || info.identity.ends_with(":quick-compress")));
     row.checked = (info.flags & PULSE_COMMAND_CHECKED) != 0;
     row.separator_after = (info.flags & PULSE_COMMAND_SEPARATOR_AFTER) != 0;
-    if (info.key) {
-        if (info.modifiers & PULSE_COMMAND_CTRL) row.shortcut += L"Ctrl+";
-        if (info.modifiers & PULSE_COMMAND_SHIFT) row.shortcut += L"Shift+";
-        if (info.modifiers & PULSE_COMMAND_ALT) row.shortcut += L"Alt+";
-        if (info.key >= VK_F1) row.shortcut += L"F" + std::to_wstring(info.key - VK_F1 + 1);
-        else row.shortcut += static_cast<wchar_t>(info.key);
+    const app::KeyChord effective = EffectiveCommandChord(info.identity, info.key, info.modifiers);
+    if (!effective.empty()) {
+        row.shortcut = app::ChordDisplay(effective);
     }
     return row;
 }
+
+std::vector<app::ExtensionShortcutInfo> CollectExtensionShortcuts(HWND owner) {
+    thread_local bool in_collect = false;
+    if (in_collect) return {};
+    in_collect = true;
+    struct ResetGuard {
+        bool& flag;
+        ~ResetGuard() { flag = false; }
+    } reset{in_collect};
+
+    HWND target = owner;
+    if (target && IsWindow(target)) {
+        g_last_command_owner.store(target, std::memory_order_release);
+    } else {
+        const HWND last = g_last_command_owner.load(std::memory_order_acquire);
+        target = (last && IsWindow(last)) ? last : nullptr;
+    }
+    if (target && GetWindowThreadProcessId(target, nullptr) != GetCurrentThreadId()) return {};
+
+    AppState* app_state = target ? GetAppState(target) : nullptr;
+    std::vector<app::ExtensionShortcutInfo> out;
+    std::set<std::string> seen;
+    auto push_entry = [&](const std::string& package_id, const std::string& identity,
+                          const std::string& title, const std::wstring& group_name,
+                          uint32_t key, uint32_t modifiers, uint32_t flags) {
+        if ((flags & PULSE_COMMAND_HIDDEN) != 0) return;
+        if (app_state && !CommandVisible(*app_state, identity)) return;
+        const std::string norm_key = app::NormalizeExtensionShortcutKey(identity);
+        if (norm_key.empty() || !seen.insert(norm_key).second) return;
+        app::ExtensionShortcutInfo item;
+        item.key = norm_key;
+        item.identity = identity;
+        item.package_id = package_id;
+        item.title = Wide(title);
+        if (item.title.empty()) item.title = Wide(identity);
+        item.group = group_name;
+        item.default_chord = ChordFromCommandKey(key, modifiers);
+        out.push_back(std::move(item));
+    };
+
+    std::vector<CommandInfo> live;
+    bool live_loaded = false;
+    const StaticCommandLanguage language = CurrentStaticLanguage();
+    const std::string language_tag = CurrentLanguageTag();
+
+    for (size_t pkg = 0; pkg < PackageCount(); ++pkg) {
+        const auto* manifest = PackageManifest(pkg);
+        if (!manifest || !manifest->native || !PackageEnabled(pkg)) continue;
+        const std::wstring group_name = PackageDisplayName(manifest->id);
+        if (target && PackageSessionLoaded(target, pkg)) {
+            if (!live_loaded) {
+                live = CommandsAdapter::Entries(target);
+                live_loaded = true;
+            }
+            for (const auto& info : live) {
+                if (info.package != manifest->id) continue;
+                push_entry(manifest->id, info.identity, info.title, group_name,
+                           info.key, info.modifiers, info.flags);
+            }
+            continue;
+        }
+        if (const auto cached = command_projection::Lookup(
+                manifest->id, ProjectionRevision(*manifest), language_tag)) {
+            for (const auto& cmd : cached->commands) {
+                const std::string identity = "native:" + manifest->id + ":" + cmd.id;
+                push_entry(manifest->id, identity, cmd.title, group_name,
+                           cmd.virtual_key, cmd.modifiers, cmd.flags);
+            }
+            continue;
+        }
+        if (manifest->command_contributions_declared) {
+            for (const auto& contrib : manifest->command_contributions) {
+                const std::string identity = "native:" + manifest->id + ":" + contrib.id;
+                push_entry(manifest->id, identity,
+                           CommandsAdapter::ResolveLocalizedText(contrib.title, language),
+                           group_name, contrib.virtual_key, contrib.modifiers, contrib.flags);
+            }
+        }
+    }
+    return out;
+}
+
+struct ExtensionShortcutProviderRegistrar {
+    ExtensionShortcutProviderRegistrar() noexcept {
+        app::SetExtensionShortcutProvider(&CollectExtensionShortcuts);
+    }
+} g_extension_shortcut_provider_registrar;
 void AssignGroupIcon(ui::FluentMenuItem& parent, uint32_t group_icon, const std::string& package_id) {
     if (group_icon != 0) {
         if (ui::IsCustomExtensionIcon(group_icon)) parent.custom_icon = group_icon;
@@ -372,6 +517,7 @@ std::vector<PackageCommandSummary> KnownPackageCommands(AppState& owner, size_t 
     return out;
 }
 std::vector<ui::FluentMenuItem> CommandRows(AppState& owner, std::wstring_view query) {
+    ContextMenuHookRegistry::Instance().ClearOwnerEphemeral(owner.hwnd);
     std::vector<ui::FluentMenuItem> rows;
     for (const auto& info : AllCommandEntries(owner)) {
         if (!info.enabled) continue;
@@ -386,7 +532,8 @@ std::vector<ui::FluentMenuItem> CommandRows(AppState& owner, std::wstring_view q
 std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* waiting_for_seven_zip,
                                                      std::string_view only_package, bool any_selection) {
     std::vector<CommandInfo> commands;
-    for (auto& info : AllCommandEntries(owner, waiting_for_seven_zip, only_package)) {
+    for (auto& info : AllCommandEntries(owner, waiting_for_seven_zip, only_package, !any_selection)) {
+        if (info.flags & (PULSE_COMMAND_NO_CONTEXT_MENU | PULSE_COMMAND_DISABLED)) continue;
         if (any_selection) info.enabled = true;
         if (!info.enabled) continue;
         if (owner.ctxMenuPrefs.PlacementForExtension(info.package) == app::ExtensionMenuPlacement::Hidden) continue;
@@ -398,8 +545,35 @@ std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* wa
         if ((flags & PULSE_COMMAND_SEPARATOR_BEFORE) != 0 && !dst.empty()) dst.back().separator_after = true;
         dst.push_back(std::move(row));
     };
-    // Rows keep registration order; a group gathers its package's commands at its first one.
+    const auto append_settings = [&](ui::FluentMenuItem& parent, const std::string& package) {
+        if (const int command = SettingsCommand(owner, package)) {
+            if (!parent.children.empty()) parent.children.back().separator_after = true;
+            ui::FluentMenuItem settings;
+            settings.command = command;
+            settings.text = l10n::Get(l10n::StringId::Settings);
+            settings.vector_icon = ui::StoreIcon::Gear;
+            parent.children.push_back(std::move(settings));
+        }
+    };
     std::vector<bool> placed(commands.size(), false);
+    const auto project_path = [&](size_t index) {
+        const auto& package = commands[index].package;
+        return menu_tree::Project<ui::FluentMenuItem>(commands, placed, index,
+            [&](std::string_view label, std::string_view prefix, uint32_t icon) {
+                ui::FluentMenuItem parent;
+                parent.text = Wide(std::string(label));
+                parent.placement_key = L"native-path:" + Wide(package) + L":" + Wide(std::string(prefix));
+                AssignGroupIcon(parent, icon, package);
+                parent.group_tint = parent.group_start = parent.group_end = true;
+                return parent;
+            },
+            [&](auto& members, const CommandInfo& item) {
+                auto row = Row(item);
+                row.detail = Wide(item.detail);
+                push_with_separators(members, std::move(row), item.flags);
+            });
+    };
+    // Rows keep registration order; a group gathers its package's commands at its first one.
     for (size_t i = 0; i < commands.size(); ++i) {
         if (placed[i]) continue;
         const auto& head = commands[i];
@@ -417,6 +591,11 @@ std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* wa
             bool same_nonempty_group = !head.group.empty();
             for (size_t k = i; k < commands.size(); ++k) {
                 if (placed[k] || commands[k].package != head.package) continue;
+                if (menu_tree::Path(commands[k]).count) {
+                    same_nonempty_group = false;
+                    members.push_back(project_path(k));
+                    continue;
+                }
                 placed[k] = true;
                 if (commands[k].group != head.group) same_nonempty_group = false;
                 if (group_icon == 0 && commands[k].group_icon != 0) group_icon = commands[k].group_icon;
@@ -426,16 +605,17 @@ std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* wa
             }
             ui::FluentMenuItem parent;
             parent.text = same_nonempty_group ? Wide(head.group) : PackageDisplayName(head.package);
+            parent.placement_key = L"native-group:" + Wide(head.package);
             AssignGroupIcon(parent, group_icon, head.package);
             parent.group_tint = parent.group_start = parent.group_end = true;
-            if (const int command = SettingsCommand(owner, head.package)) {
-                if (!members.empty()) members.back().separator_after = true;
-                ui::FluentMenuItem settings;
-                settings.command = command; settings.text = l10n::Get(l10n::StringId::Settings);
-                settings.vector_icon = ui::StoreIcon::Gear;
-                members.push_back(std::move(settings));
-            }
             parent.children = std::move(members);
+            append_settings(parent, head.package);
+            rows.push_back(std::move(parent));
+            continue;
+        }
+        if (menu_tree::Path(head).count) {
+            auto parent = project_path(i);
+            append_settings(parent, head.package);
             rows.push_back(std::move(parent));
             continue;
         }
@@ -450,7 +630,8 @@ std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* wa
         bool submenu = false;
         uint32_t group_icon = 0;
         for (size_t k = i; k < commands.size(); ++k) {
-            if (placed[k] || commands[k].package != head.package || commands[k].group != head.group) continue;
+            if (placed[k] || commands[k].package != head.package || commands[k].group != head.group ||
+                menu_tree::Path(commands[k]).count) continue;
             placed[k] = true;
             submenu = submenu || (commands[k].flags & PULSE_COMMAND_GROUP_SUBMENU) != 0;
             if (group_icon == 0 && commands[k].group_icon != 0) group_icon = commands[k].group_icon;
@@ -461,20 +642,17 @@ std::vector<ui::FluentMenuItem> ContextMenuCommandRows(AppState& owner, bool* wa
         if (submenu) {
             ui::FluentMenuItem parent;
             parent.text = Wide(head.group);
+            parent.placement_key = L"native-group:" + Wide(head.package) + L":" + Wide(head.group);
             AssignGroupIcon(parent, group_icon, head.package);
             parent.group_tint = parent.group_start = parent.group_end = true;
-            if (const int command = SettingsCommand(owner, head.package)) {
-                if (!members.empty()) members.back().separator_after = true;
-                ui::FluentMenuItem settings;
-                settings.command = command; settings.text = l10n::Get(l10n::StringId::Settings);
-                settings.vector_icon = ui::StoreIcon::Gear;
-                members.push_back(std::move(settings));
-            }
             parent.children = std::move(members);
+            append_settings(parent, head.package);
             rows.push_back(std::move(parent));
         } else {
             ui::FluentMenuItem caption;
             caption.heading = true; caption.text = Wide(head.group);
+            caption.placement_key = L"native-caption:" + std::to_wstring(head.package.size()) +
+                                    L":" + Wide(head.package) + Wide(head.group);
             caption.trailing_command = SettingsCommand(owner, head.package);
             caption.enabled = caption.trailing_command != 0;
             caption.trailing_vector_icon = ui::StoreIcon::Gear;
@@ -666,13 +844,18 @@ bool HandleContributedCommand(AppState& owner, int command) {
     }
     return CommandsAdapter::Invoke(owner.hwnd, command);
 }
+bool HandleDynamicMenuCommand(AppState& owner, int command) {
+    if (!ContextMenuHookRegistry::Instance().HasDynamicToken(owner.hwnd, command)) return false;
+    if (!CommandVisible(owner, CommandsAdapter::Identity(owner.hwnd, command))) return true;
+    return CommandsAdapter::Invoke(owner.hwnd, command);
+}
 bool HandleContributedShortcut(AppState& owner, WPARAM key) {
-    const uint32_t modifiers = (GetKeyState(VK_CONTROL) < 0 ? PULSE_COMMAND_CTRL : 0u) |
-        (GetKeyState(VK_SHIFT) < 0 ? PULSE_COMMAND_SHIFT : 0u) | (GetKeyState(VK_MENU) < 0 ? PULSE_COMMAND_ALT : 0u);
-    if (!modifiers && (key < VK_F1 || key > VK_F24)) return false;
-    const auto vk = static_cast<uint32_t>(key);
-    PrepareCommandPackages(owner);
-    if (InvokeLiveShortcut(owner, vk, modifiers)) return true;
+    const app::KeyChord pressed = app::CurrentChord(static_cast<UINT>(key));
+    if (pressed.empty() || (pressed.mods & app::kKeyWin) != 0) return false;
+    if (!pressed.mods && (pressed.vk < VK_F1 || pressed.vk > VK_F24)) return false;
+    if (owner.hwnd) g_last_command_owner.store(owner.hwnd, std::memory_order_release);
+    PrepareContributors(owner);
+    if (InvokeLiveShortcut(owner, pressed)) return true;
 
     CommandSelection selection;
     bool selection_captured = false;
@@ -685,7 +868,9 @@ bool HandleContributedShortcut(AppState& owner, WPARAM key) {
         if (const auto cached = command_projection::Lookup(
                 manifest->id, ProjectionRevision(*manifest), language_tag)) {
             for (const auto& cmd : cached->commands) {
-                if (cmd.virtual_key != vk || cmd.modifiers != modifiers) continue;
+                const std::string identity = "native:" + manifest->id + ":" + cmd.id;
+                const app::KeyChord effective = EffectiveCommandChord(identity, cmd.virtual_key, cmd.modifiers);
+                if (effective.empty() || effective != pressed) continue;
                 if (!selection_captured) {
                     selection = CaptureWindowCommandSelection(owner);
                     selection_captured = true;
@@ -695,13 +880,15 @@ bool HandleContributedShortcut(AppState& owner, WPARAM key) {
                 if (!info.enabled || !CommandVisible(owner, info.identity)) continue;
                 if (!EnsureCommandPackageStarted(owner, pkg)) return false;
                 if (CommandsAdapter::InvokeIdentity(owner.hwnd, info.identity)) return true;
-                return InvokeLiveShortcut(owner, vk, modifiers);
+                return InvokeLiveShortcut(owner, pressed);
             }
             continue;
         }
         if (!manifest->command_contributions_declared) continue;
         for (const auto& contrib : manifest->command_contributions) {
-            if (contrib.virtual_key != vk || contrib.modifiers != modifiers) continue;
+            const std::string identity = "native:" + manifest->id + ":" + contrib.id;
+            const app::KeyChord effective = EffectiveCommandChord(identity, contrib.virtual_key, contrib.modifiers);
+            if (effective.empty() || effective != pressed) continue;
             if (!selection_captured) {
                 selection = CaptureWindowCommandSelection(owner);
                 selection_captured = true;
@@ -711,7 +898,7 @@ bool HandleContributedShortcut(AppState& owner, WPARAM key) {
             if (!info.enabled || !CommandVisible(owner, info.identity)) continue;
             if (!EnsureCommandPackageStarted(owner, pkg)) return false;
             if (CommandsAdapter::InvokeIdentity(owner.hwnd, info.identity)) return true;
-            return InvokeLiveShortcut(owner, vk, modifiers);
+            return InvokeLiveShortcut(owner, pressed);
         }
     }
     return false;

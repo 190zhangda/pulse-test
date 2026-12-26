@@ -1,4 +1,5 @@
 #include "archive_paths.h"
+#include "archive_service.h"
 // plugin.cpp - the official Pulse 7-Zip extension: context-menu commands for
 // extracting, testing, compressing and checksums, plus archive previews.
 #include <windows.h>
@@ -46,9 +47,12 @@ struct Plugin {
     PulsePreviewV1 preview{};
     std::array<pulse::sdk::CommandRegistration, static_cast<size_t>(Command::Count)> registrations;
     pulse::sdk::CommandRegistration browse_registration;
+    pulse::sdk::CommandRegistration names_registration;
     pulse::sdk::CommandRegistration auto_extract_registration;
     PulseIconId browse_icon = PULSE_ICON_FOLDER;
     ArchiveVfsManager vfs;
+    pulse::sdk::ContextClient::Subscription navigation;
+    pulse::seven_zip::ArchiveService archive_service;
     bool auto_extract = false;  // extract-auto is registered
     std::array<PulseCommandId, static_cast<size_t>(Command::Count)> ids{};
     std::array<std::string, static_cast<size_t>(Command::Count)> titles;
@@ -63,6 +67,7 @@ struct Plugin {
     std::optional<pulse::sdk::WorkbenchClient> workbench;
     pulse::sdk::WorkbenchClient::LocaleSubscription locale_sub;
     std::optional<PendingCommand> pending_command;
+    std::optional<std::wstring> pending_open;  // an archive opened before the settings loaded
     explicit Plugin(const PulseHostV1& value) : host(value) {}
 };
 
@@ -80,22 +85,33 @@ std::string Utf8(const std::wstring& value) {
     WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), n, nullptr, nullptr);
     return out;
 }
-std::wstring BaseName(const std::vector<std::wstring>& paths) {
+std::wstring BaseName(const std::vector<std::wstring>& paths, std::optional<bool> folder = std::nullopt) {
     if (paths.size() != 1) {
         return archive_paths::ParentArchiveName(fs::path(paths.front()));
     }
     const fs::path path(paths.front());
     if (archive_paths::RootLength(path.wstring()) == path.wstring().size()) return L"Archive";
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) return path.filename().wstring();
+    if (!folder) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        folder = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    }
+    if (*folder) return path.filename().wstring();
     const auto stem = path.stem().wstring();
     return stem.empty() ? path.filename().wstring() : stem;
 }
 
-PulseStatus PULSE_CALL Activate(void*) {
-    return engine::SupportedFormats().empty() ? PULSE_ERROR_INITIALIZATION : PULSE_OK;
+void RegisterArchiveService(Plugin& plugin);
+PulseStatus PULSE_CALL Activate(void* value) {
+    // Keep the verified format list, not the probe's 7z.dll process.
+    const bool ready = !engine::SupportedFormats().empty();
+    engine::ShutdownWorkers();
+    if (!ready) return PULSE_ERROR_INITIALIZATION;
+    // Messaging is optional. Existing menu commands work on older hosts.
+    try { RegisterArchiveService(*static_cast<Plugin*>(value)); } catch (...) {}
+    return PULSE_OK;
 }
-void PULSE_CALL Deactivate(void*) {
+void PULSE_CALL Deactivate(void* value) {
+    static_cast<Plugin*>(value)->archive_service.Close();
     engine::ShutdownWorkers();
 }
 
@@ -119,7 +135,8 @@ Jobs::ExtractMode ModeOf(const Settings& settings) {
 
 // Everything comes from the extension settings: one click, no dialog, except
 // "Extract to…" (a folder picker by design) and "Add to archive…" (options).
-void Run(Plugin& plugin, Command command, const std::vector<std::wstring>& paths) {
+void Run(Plugin& plugin, Command command, const std::vector<std::wstring>& paths,
+         pulse::seven_zip::ArchiveService::Lease dialog = {}) {
     if (paths.empty() || !plugin.settings->CommandShown(static_cast<int>(command))) return;
     const auto parent = Utf8(archive_paths::Parent(fs::path(paths.front())).wstring());
     auto& settings = *plugin.settings;
@@ -136,6 +153,7 @@ void Run(Plugin& plugin, Command command, const std::vector<std::wstring>& paths
         Destination chosen;
         if (plugin.staging.choose_destination(plugin.staging.context, View(fixed.empty() ? parent : fixed), Destination::Chosen, &chosen) != PULSE_OK ||
             chosen.status != PULSE_OK || chosen.path.empty()) return;
+        if (dialog && !dialog->active) return;
         for (const auto& path : paths) jobs.Extract(path, chosen.path, ModeOf(settings));
         break;
     }
@@ -158,15 +176,19 @@ void Run(Plugin& plugin, Command command, const std::vector<std::wstring>& paths
     case Command::Add: {
         Plugin* self = &plugin;
         Dialogs::CompressSource source;
-        source.base = BaseName(paths);
+        source.base = BaseName(paths, dialog ? std::optional<bool>(dialog->folder) : std::nullopt);
+        source.count = paths.size();
         const auto first = Utf8(fs::path(paths.front()).filename().wstring());
         source.title = paths.size() == 1 ? first : text::Format(T::SourceMore, first, std::to_string(paths.size() - 1));
         const auto folder = archive_paths::Parent(fs::path(paths.front()));
         source.detail = text::Format(T::SourceSaveTo, Utf8(folder.filename().empty() ? folder.wstring() : folder.filename().wstring()));
         std::error_code folder_error;
-        source.folder = fs::is_directory(paths.front(), folder_error);
+        source.folder = dialog ? dialog->folder : fs::is_directory(paths.front(), folder_error);
         plugin.dialogs->ChooseCompression(source, settings.Format(), settings.Level(), {},
-            [self, paths, parent](bool ok, CompressChoice choice) { if (ok) self->jobs->Compress(paths, parent, std::move(choice)); });
+            [self, paths, parent, dialog](bool ok, CompressChoice choice) {
+                if (dialog && !dialog->Finish()) return;
+                if (ok) self->jobs->Compress(paths, parent, std::move(choice));
+            });
         break;
     }
     case Command::Hash:
@@ -175,6 +197,40 @@ void Run(Plugin& plugin, Command command, const std::vector<std::wstring>& paths
     default:
         break;
     }
+}
+
+Command DialogCommand(pulse::sdk::ArchiveAction action) {
+    return action == pulse::sdk::ArchiveAction::ExtractTo ? Command::To : Command::Add;
+}
+
+void RegisterArchiveService(Plugin& plugin) {
+    (void)plugin.archive_service.Open(plugin.host, engine::ArchiveExtensions(),
+        [&plugin](std::function<void()> fn) -> PulseStatus {
+            if (plugin.settings->Ready()) return plugin.dispatch->Post(std::move(fn));
+            return plugin.archive_service.AfterSettings([&plugin, fn = std::move(fn)]() mutable {
+                (void)plugin.dispatch->Post(std::move(fn));
+            }, [&plugin] { plugin.settings->EnsureLoaded(); });
+        },
+        [&plugin](pulse::sdk::ArchiveAction action) {
+            if (plugin.pending_command || plugin.pending_open) return false;
+            // A cold request waits in AfterSettings. The service rechecks
+            // this predicate and the original selection on the dispatch turn.
+            if (!plugin.settings->Ready()) return true;
+            const auto command = DialogCommand(action);
+            return plugin.ids[static_cast<size_t>(command)] != 0 &&
+                plugin.settings->CommandShown(static_cast<int>(command));
+        },
+        [&plugin](pulse::seven_zip::ArchiveService::Lease dialog) {
+            if (!plugin.settings->Ready()) return;
+            std::vector<std::wstring> paths;
+            paths.reserve(dialog->paths.size());
+            for (const auto& utf8 : dialog->paths) {
+                auto path = Wide(View(utf8));
+                if (path.empty()) return;
+                paths.push_back(std::move(path));
+            }
+            Run(plugin, DialogCommand(dialog->request.action), paths, dialog);
+        });
 }
 
 void Invoke(Plugin& plugin, Command command, const PulseContextSelectionSnapshot& selection) {
@@ -330,8 +386,17 @@ PulseStatus RegisterBrowseCommand(Plugin& plugin) {
         });
 }
 
-// What opening an archive runs: Pulse's own double-click on an archive nothing opens, and File
-// Explorer's once 接管压缩包 made it Pulse's (pulse:extract:, open_routing.cpp).
+// What opening an archive runs: Pulse's own double-click on an archive nothing opens, and any app's
+// once 接管压缩包 made it Pulse's (--ext-open ... archive-open, or legacy pulse:extract:). The id stays
+// extract-auto for the manifest handler and older hosts; it follows 双击压缩包时: 打开浏览 mounts the
+// archive in the current tab, 智能解压 extracts next to it. (在 Pulse 里打开 is the host's preview and
+// only reaches here from a stale association; browsing is the closest non-extracting answer.)
+void OpenArchiveOnDoubleClick(Plugin& plugin, const std::wstring& path) {
+    if (plugin.settings->OpenBehavior() != 0 && plugin.vfs.Available() && plugin.vfs.OpenArchive(path, false) == PULSE_OK) return;
+    // Opening an archive is independent of the menu's destination/mode preferences.
+    plugin.jobs->Extract(path, Utf8(archive_paths::Parent(fs::path(path)).wstring()), Jobs::ExtractMode::Smart);
+}
+
 bool WantsAutoExtract(const Plugin& plugin) {
     return plugin.settings->CommandShown(static_cast<int>(Command::Extract)) || plugin.settings->TakeOver();
 }
@@ -372,9 +437,43 @@ PulseStatus RegisterAutoExtract(Plugin& plugin) {
                 bool supported = false;
                 for (const auto* candidate : extensions) if (extension == candidate) supported = true;
                 if (!supported) return;
-                // Opening an unassociated archive is independent of the menu's destination/mode preferences.
-                self->jobs->Extract(path, Utf8(archive_paths::Parent(fs::path(path)).wstring()), Jobs::ExtractMode::Smart);
+                if (!self->settings->Ready()) {
+                    // A cold start from another app: never act on the defaults; run once the choice has loaded.
+                    if (!self->pending_open) self->pending_open = path;
+                    self->settings->EnsureLoaded();
+                    return;
+                }
+                OpenArchiveOnDoubleClick(*self, path);
             } catch (...) {}
+        });
+}
+
+PulseStatus RegisterZipNames(Plugin& plugin) {
+    PulseCommandDescriptor descriptor{};
+    descriptor.size = sizeof(descriptor);
+    descriptor.id = View("zip-names");
+    descriptor.title = View(text::Get(T::ArchiveZipFix));
+    descriptor.detail = View(text::Get(T::ArchiveZipFixHint));
+    descriptor.group = View(text::Get(T::SettingsTitle));
+    descriptor.flags = plugin.settings->MenuSubmenu() ? PULSE_COMMAND_GROUP_SUBMENU : 0u;
+    descriptor.icon = PULSE_COMMAND_ICON_EXTRACT;
+    descriptor.kinds = PULSE_COMMAND_FILES;
+    descriptor.min_selection = descriptor.max_selection = 1;
+    const auto ext = View(".zip");
+    descriptor.extensions = &ext;
+    descriptor.extension_count = 1;
+    return plugin.names_registration.Register(plugin.commands, descriptor,
+        [&plugin](PulseCommandId, const PulseContextSelectionSnapshot& selection) {
+            if (selection.entry_count != 1 || !selection.entries) return;
+            const auto path = Wide(selection.entries[0].path);
+            if (path.empty()) return;
+            plugin.dialogs->ChooseZipNames(*plugin.dispatch, path, plugin.vfs.Available(), [&plugin, path](uint32_t cp, bool browse) {
+                if (browse) { (void)plugin.vfs.OpenArchive(path, false, cp); return; }
+                Destination chosen;
+                const auto folder = Utf8(archive_paths::Parent(fs::path(path)).wstring());
+                if (plugin.staging.choose_destination(plugin.staging.context, View(folder), Destination::Chosen, &chosen) == PULSE_OK &&
+                    chosen.status == PULSE_OK && !chosen.path.empty()) plugin.jobs->Extract(path, chosen.path, ModeOf(*plugin.settings), cp);
+            });
         });
 }
 
@@ -385,12 +484,15 @@ PulseStatus RegisterCommands(Plugin& plugin) {
     }
     const auto browse_st = RegisterBrowseCommand(plugin);
     if (browse_st != PULSE_OK) return browse_st;
+    const auto names_st = RegisterZipNames(plugin);
+    if (names_st != PULSE_OK) return names_st;
     return RegisterAutoExtract(plugin);
 }
 
 // Settings changed: menu titles that name the behavior follow it.
 void Refresh(Plugin& plugin) {
     auto pending = std::exchange(plugin.pending_command, std::nullopt);
+    plugin.archive_service.SettingsLoaded(plugin.settings->Ready() && !pending && !plugin.pending_open);
     if (!plugin.settings->Ready()) return;
     plugin.jobs->RememberPasswords(plugin.settings->RememberPasswords());
     bool changed = false;
@@ -404,6 +506,7 @@ void Refresh(Plugin& plugin) {
     if (changed) RegisterCommands(plugin);
     else if (plugin.auto_extract != WantsAutoExtract(plugin)) RegisterAutoExtract(plugin);
     if (pending) Run(plugin, pending->command, pending->paths);
+    if (auto open = std::exchange(plugin.pending_open, std::nullopt)) OpenArchiveOnDoubleClick(plugin, *open);
 }
 
 void OnLocaleChanged(Plugin& plugin, const PulseHostLocale& locale) {
@@ -469,17 +572,21 @@ PulseStatus RegisterPreviews(Plugin& plugin) {
 
 void PULSE_CALL Destroy(void* value) {
     auto* plugin = static_cast<Plugin*>(value);
+    plugin->archive_service.Close();
+    plugin->navigation.Reset();
     plugin->locale_sub.Reset();
     plugin->workbench.reset();
     if (plugin->jobs) plugin->jobs->CancelAll();
     for (auto& registration : plugin->registrations) registration.Reset();
     plugin->browse_registration.Reset();
+    plugin->names_registration.Reset();
     plugin->auto_extract_registration.Reset();
     if (plugin->preview.context) for (const auto id : plugin->previews) plugin->preview.unregister_provider(plugin->preview.context, id);
+    plugin->vfs.Clear();
     if (plugin->dispatch) plugin->dispatch->Close();
     plugin->jobs.reset();
     plugin->settings.reset();
-    plugin->vfs.Clear();
+    plugin->dialogs.reset(); // Cancel and join filename previews before shutting down worker IPC.
     engine::ShutdownWorkers();
     delete plugin;
 }
@@ -501,7 +608,9 @@ extern "C" __declspec(dllexport) PulseStatus PULSE_CALL PulsePluginEntryV1(const
         return PULSE_ERROR_UNAVAILABLE;
     try {
         plugin->dispatch = std::make_unique<pulse::sdk::DispatchQueue>(plugin->dispatch_api);
-        plugin->dialogs = std::make_unique<Dialogs>(plugin->dialogs_api);
+        plugin->dialogs = std::make_unique<Dialogs>(plugin->dialogs_api, [plugin](std::function<void()> fn) {
+            return plugin->dispatch->Post(std::move(fn)) == PULSE_OK;
+        });
         plugin->jobs = std::make_unique<Jobs>(tasks, plugin->staging, *plugin->dispatch, *plugin->dialogs);
         plugin->settings = std::make_unique<Settings>();
         plugin->workbench = pulse::sdk::WorkbenchClient::TryQuery(plugin->host);
@@ -511,7 +620,17 @@ extern "C" __declspec(dllexport) PulseStatus PULSE_CALL PulsePluginEntryV1(const
                 text::SetHostLanguage(locale.language_tag);
             }
         }
-        (void)plugin->vfs.Initialize(plugin->host);
+        if (plugin->vfs.Initialize(plugin->host)) {
+            plugin->vfs.SetPrompt([plugin](const std::wstring& archive, bool retry, const engine::Cancelled& cancelled,
+                                          std::wstring& password) {
+                return plugin->dialogs->BrowsePassword(*plugin->dispatch, archive, retry, cancelled, password);
+            });
+            if (auto context = pulse::sdk::ContextClient::TryQuery(plugin->host)) {
+                context->Subscribe([plugin](const pulse::sdk::FolderContext& folder) {
+                    if (folder.FolderChanged()) plugin->vfs.Navigation(folder.directory);
+                }, plugin->navigation);
+            }
+        }
         if (auto icons = pulse::sdk::IconsClient::TryQuery(plugin->host)) {
             PulseIconId id = 0;
             if (icons->Resolve("sevenzip-browse", id) == PULSE_OK && id != 0) {
@@ -523,7 +642,8 @@ extern "C" __declspec(dllexport) PulseStatus PULSE_CALL PulsePluginEntryV1(const
     auto status = RegisterCommands(*plugin);
     if (status != PULSE_OK) return status;
     try {
-        status = plugin->settings->Initialize(plugin->host, plugin->staging, *plugin->dispatch, [plugin] { try { Refresh(*plugin); } catch (...) {} });
+        status = plugin->settings->Initialize(plugin->host, plugin->staging, *plugin->dispatch,
+            [plugin] { try { Refresh(*plugin); } catch (...) {} }, [plugin] { plugin->dialogs->ManagePasswords(); });
         if (status != PULSE_OK) return status;
         if (plugin->workbench && plugin->workbench->SupportsV3()) {
             if (auto sub = plugin->workbench->SubscribeLocale([plugin](const PulseHostLocale& next) {

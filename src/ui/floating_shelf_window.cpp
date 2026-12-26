@@ -1,4 +1,7 @@
 #include "floating_shelf_window.h"
+#include "layer_alphas.h"
+#include "dialog_edit_surface.h"
+#include "window_glass_pointer.h"
 #include "typography.h"
 #include "ui_motion.h"
 #include "window_helpers.h"
@@ -208,13 +211,17 @@ struct FloatingShelfWindow::Impl {
     FloatingShelfCallbacks cb;
     HWND hwnd = nullptr;
     HWND edit = nullptr;
-    WNDPROC orig_edit_proc = nullptr;
+    bool edit_optical = false;
+    D2D1_COLOR_F edit_ink{};
     HFONT edit_font = nullptr;
     HBRUSH edit_brush = nullptr;
     ShelfOleDropTarget* drop_target = nullptr;
     bool ole_initialized = false;
 
     Compositor compositor;
+    WindowGlassSettings glass_settings;
+    HWND glass_owner = nullptr;
+    bool liquid = false;
     ThumbnailCache thumbs{8ull * 1024ull * 1024ull, 64};
     ShellIconCache icons;
     ShelfPtr<ID2D1SolidColorBrush> brush;
@@ -236,6 +243,7 @@ struct FloatingShelfWindow::Impl {
     WindowEffect effect = WindowEffect::Acrylic;
     D2D1_COLOR_F accent{0.0f, 0.404f, 0.753f, 1.0f};
     bool backdrop = false;
+    int transparency = 50;
     float scale = 1.0f;
 
     bool visible = false;
@@ -252,7 +260,7 @@ struct FloatingShelfWindow::Impl {
     DWORD drop_keys = 0;
     float min_drop_h_dip = 0.0f;
     bool auto_hide_pending = false;
-    POINT switch_menu_anchor{};
+    RECT switch_menu_anchor{};
 
     // Window move drag state.
     bool moving_window = false;
@@ -336,8 +344,13 @@ struct FloatingShelfWindow::Impl {
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
         const BOOL no_trans = TRUE;
         DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &no_trans, sizeof(no_trans));
-        const WindowEffect shelf_effect = effect == WindowEffect::None || !SystemAllowsPopupAcrylic()
-            ? WindowEffect::None : WindowEffect::Acrylic;
+        const bool allowed = effect != WindowEffect::None && SystemAllowsPopupAcrylic();
+        liquid = allowed && effect == WindowEffect::LiquidGlass && glass_settings.menus;
+        if (!liquid) {
+            dialog_glass::Reset(hwnd);
+        }
+        const WindowEffect shelf_effect = liquid ? WindowEffect::LiquidGlass :
+            allowed && effect != WindowEffect::LiquidGlass ? WindowEffect::Acrylic : WindowEffect::None;
         backdrop = ApplyWindowEffect(hwnd, shelf_effect, dark);
         if (edit_brush) { DeleteObject(edit_brush); edit_brush = nullptr; }
         edit_brush = CreateSolidBrush(dark ? RGB(36, 40, 50) : RGB(255, 255, 255));
@@ -346,6 +359,7 @@ struct FloatingShelfWindow::Impl {
     bool EnsureGraphics(int w_px, int h_px) {
         if (!hwnd) return false;
         if (compositor.NeedsRecovery()) {
+            dialog_glass::Reset(hwnd);
             brush.Reset();
             icons.Reset();
             thumbs.Reset();
@@ -451,7 +465,7 @@ struct FloatingShelfWindow::Impl {
         const float s = scale;
         const float W = static_cast<float>(w_px), H = static_cast<float>(h_px);
         const Theme th = MakeTheme(dark, accent);
-        const ShelfColors p = MakeShelfColors(dark, IsHighContrast(), th);
+        ShelfColors p = MakeShelfColors(dark, IsHighContrast(), th);
         auto B = [&](const D2D1_COLOR_F& c) { brush->SetColor(c); return brush.Get(); };
 
         TrayDeckView& d = cached_view;
@@ -492,10 +506,33 @@ struct FloatingShelfWindow::Impl {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), pop_alpha), nullptr);
         }
 
-        // Surface tint (translucent over DWM Acrylic when available)
+        // A detached shelf may straddle another application. An owner frame is valid
+        // only when it covers the whole shelf; otherwise DWM samples behind this HWND.
+        bool light_ink = dark;
+        const bool glass_available = liquid && !IsHighContrast() && compositor.UsesTransparentComposition();
+        const bool sampled = glass_available && glass_owner &&
+            dialog_glass::Draw(compositor, shell_rc, scale, dark, light_ink, glass_owner, hwnd, rad);
+        const bool owner_material = sampled && dialog_glass::HasCompleteFrame(hwnd);
+        const bool native_material = sampled && !owner_material;
+        if (owner_material) p = MakeShelfColors(light_ink, false, th);
+        edit_optical = owner_material || native_material;
+        edit_ink = p.strong;
+
+        // Preserve the normal theme's surface; the owned optical pass already
+        // includes its reading veil. Native glass has no CPU-readable luminance.
         D2D1_COLOR_F surf = p.shelf_bg;
-        if (!IsHighContrast() && backdrop && compositor.UsesTransparentComposition()) {
-            surf.a = dark ? 0.72f : 0.76f;
+        if (owner_material) {
+            surf.a = 0.0f;
+        } else if (native_material) {
+            const float clarity = static_cast<float>(std::clamp(transparency, 0, 90)) / 90.0f;
+            surf.a = (dark ? 0.52f : 0.61f) - 0.16f * clarity;
+        } else if (!liquid && !IsHighContrast() && backdrop && compositor.UsesTransparentComposition()) {
+            // The search window's glass at the default panel transparency (50),
+            // thinner or thicker with that slider like the main window's layers;
+            // the old 0.72/0.76 read as a solid card next to a Mica window.
+            static constexpr float kGlassScale[5] = {1.30f, 1.15f, 1.0f, 0.80f, 0.60f};
+            const float t = static_cast<float>(std::clamp(transparency, 0, 90)) / 100.0f;
+            surf.a = (std::min)(0.90f, (dark ? 0.54f : 0.62f) * LerpStops(t, kGlassScale));
         } else {
             surf = p.shelf_solid;
         }
@@ -539,6 +576,16 @@ struct FloatingShelfWindow::Impl {
                                   d, p, switch_btn_rc, s, is_hot(HitKind::ShelfSwitch),
                                   true, tag_limit);
             add_hit(switch_btn_rc, HitKind::ShelfSwitch);
+        } else if (edit) {
+            if (edit_optical) {
+                RECT r{}; GetWindowRect(edit, &r);
+                MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&r), 2);
+                auto plate = D2D1::RoundedRect(D2D1::RectF(static_cast<float>(r.left) - 1, static_cast<float>(r.top) - 1,
+                    static_cast<float>(r.right) + 1, static_cast<float>(r.bottom) + 1), 4 * s, 4 * s);
+                dc->FillRoundedRectangle(plate, B(p.chip));
+                dc->DrawRoundedRectangle(plate, B(p.acc2), s);
+            }
+            dialog_field::DrawIfOptical(compositor, edit, fmt_title.Get(), edit_ink, edit_optical);
         }
 
         // 3. Body
@@ -1079,20 +1126,25 @@ struct FloatingShelfWindow::Impl {
     }
 
     // --- Inline Rename ---
-    static LRESULT CALLBACK EditSubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    static LRESULT CALLBACK EditSubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+        auto* self = reinterpret_cast<Impl*>(ref);
         if (self) {
             if (msg == WM_KEYDOWN) {
                 if (wp == VK_RETURN) { self->FinishInlineRename(true); return 0; }
                 if (wp == VK_ESCAPE) { self->FinishInlineRename(false); return 0; }
-            } else if (msg == WM_KILLFOCUS) {
-                LRESULT r = CallWindowProcW(self->orig_edit_proc, h, msg, wp, lp);
-                self->FinishInlineRename(true);
-                return r;
             }
+            LRESULT result{};
+            if (self->edit_optical) {
+                const auto clear = Rgba(0, 0.0f);
+                if (!HandleChildEditMessage(self->compositor, self->fmt_title.Get(), self->edit_ink, clear,
+                        self->edit_brush, h, msg, wp, lp, result))
+                    result = DefPresentedChildEditProc(self->compositor, self->fmt_title.Get(),
+                        self->edit_ink, clear, h, msg, wp, lp);
+            } else result = DefSubclassProc(h, msg, wp, lp);
+            if (msg == WM_KILLFOCUS) self->FinishInlineRename(true);
+            return result;
         }
-        return self && self->orig_edit_proc ? CallWindowProcW(self->orig_edit_proc, h, msg, wp, lp)
-                                            : DefWindowProcW(h, msg, wp, lp);
+        return DefSubclassProc(h, msg, wp, lp);
     }
 
     void StartRename(const std::wstring& initial) {
@@ -1104,15 +1156,14 @@ struct FloatingShelfWindow::Impl {
         const int w = static_cast<int>(std::lround(132.0f * s));
         const int h = static_cast<int>(std::lround(26.0f * s));
         if (!edit) {
-            edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                   WS_CHILD | ES_AUTOHSCROLL,
-                                   x, y, w, h, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kEditId)),
-                                   GetModuleHandleW(nullptr), nullptr);
+            edit = CreateChildEdit(hwnd);
+            if (edit && !SetWindowSubclass(edit, EditSubclassProc, kEditId, reinterpret_cast<DWORD_PTR>(this))) {
+                DestroyWindow(edit);
+                edit = nullptr;
+            }
             if (edit) {
                 SendMessageW(edit, EM_SETLIMITTEXT, 16, 0);
-                SetWindowLongPtrW(edit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-                orig_edit_proc = reinterpret_cast<WNDPROC>(
-                    SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(EditSubclassProc)));
+                SetWindowLongPtrW(edit, GWLP_ID, kEditId);
             }
         }
         if (!edit) { renaming = false; return; }
@@ -1120,8 +1171,11 @@ struct FloatingShelfWindow::Impl {
         edit_font = CreateFontW(-static_cast<int>(std::lround(12.5f * s)), 0, 0, 0, FW_SEMIBOLD,
                                 FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        const auto ex = GetWindowLongPtrW(edit, GWL_EXSTYLE);
+        const auto desired = edit_optical ? ex & ~static_cast<LONG_PTR>(WS_EX_CLIENTEDGE) : ex | WS_EX_CLIENTEDGE;
+        if (desired != ex) SetWindowLongPtrW(edit, GWL_EXSTYLE, desired);
         if (edit_font) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font), TRUE);
-        SetWindowPos(edit, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+        SetWindowPos(edit, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW | SWP_FRAMECHANGED);
         SetWindowTextW(edit, initial.c_str());
         SetForegroundWindow(hwnd);
         SetFocus(edit);
@@ -1168,13 +1222,23 @@ struct FloatingShelfWindow::Impl {
             return DefWindowProcW(h, msg, TRUE, -1);
         case WM_MOUSEACTIVATE:
             return (ole_dropping || drop_ready) ? MA_NOACTIVATE : MA_ACTIVATE;
+        case WM_MOVE:
+            if (visible && liquid) InvalidateRect(h, nullptr, FALSE);
+            break;
+        case WM_SETTINGCHANGE:
+        case WM_POWERBROADCAST:
+        case WM_THEMECHANGED:
+            ApplyDwmChrome();
+            if (visible) InvalidateRect(h, nullptr, FALSE);
+            break;
         case WM_ERASEBKGND:
             return 1;
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wp);
-            SetTextColor(hdc, dark ? RGB(242, 242, 242) : RGB(48, 59, 80));
-            SetBkColor(hdc, dark ? RGB(36, 40, 50) : RGB(255, 255, 255));
-            return reinterpret_cast<LRESULT>(edit_brush);
+            if (auto matte = dialog_field::Matte(reinterpret_cast<HWND>(lp), hdc)) return reinterpret_cast<LRESULT>(matte);
+            SetTextColor(hdc, HcEditText(dark ? RGB(242, 242, 242) : RGB(48, 59, 80)));
+            SetBkColor(hdc, HcEditBack(dark ? RGB(36, 40, 50) : RGB(255, 255, 255)));
+            return reinterpret_cast<LRESULT>(EditBackBrush(edit_brush));
         }
         case WM_DPICHANGED: {
             const float new_scale = static_cast<float>(HIWORD(wp)) / 96.0f;
@@ -1233,6 +1297,7 @@ struct FloatingShelfWindow::Impl {
             break;
         }
         case WM_MOUSEMOVE: {
+            if (liquid) UpdateWindowGlassPointer(h, {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             if (!tracking_mouse) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
                 TrackMouseEvent(&tme);
@@ -1352,7 +1417,7 @@ struct FloatingShelfWindow::Impl {
             KillTimer(h, kSwitchMenuTimer);
             POINT sp{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ClientToScreen(h, &sp);
-            if (cb.open_more_menu) cb.open_more_menu(sp);
+            if (cb.open_more_menu) cb.open_more_menu(RECT{sp.x, sp.y, sp.x, sp.y});
             return 0;
         }
         case WM_KEYDOWN: {
@@ -1389,11 +1454,18 @@ struct FloatingShelfWindow::Impl {
         return DefWindowProcW(h, msg, wp, lp);
     }
 
+    static RECT ScreenRect(HWND h, const D2D1_RECT_F& r) {
+        POINT a{static_cast<LONG>(std::floor(r.left)), static_cast<LONG>(std::floor(r.top))};
+        POINT b{static_cast<LONG>(std::ceil(r.right)), static_cast<LONG>(std::ceil(r.bottom))};
+        ClientToScreen(h, &a);
+        ClientToScreen(h, &b);
+        return {a.x, a.y, b.x, b.y};
+    }
+
     void ActivateHit(HWND h, const HitZone& hit) {
         switch (hit.kind) {
         case HitKind::ShelfSwitch: {
-            POINT anchor{static_cast<LONG>(hit.rc.left), static_cast<LONG>(hit.rc.bottom)};
-            ClientToScreen(h, &anchor);
+            const RECT anchor = ScreenRect(h, hit.rc);
             POINT click = press_screen;
             ScreenToClient(h, &click);
             if (static_cast<float>(click.x) < hit.rc.right - 21.0f * scale) {
@@ -1410,8 +1482,7 @@ struct FloatingShelfWindow::Impl {
             ReconcileAutoHide(false);
             break;
         case HitKind::More: {
-            POINT anchor{static_cast<LONG>(hit.rc.right), static_cast<LONG>(hit.rc.bottom)};
-            ClientToScreen(h, &anchor);
+            const RECT anchor = ScreenRect(h, hit.rc);
             if (cb.open_more_menu) cb.open_more_menu(anchor);
             break;
         }
@@ -1465,8 +1536,7 @@ struct FloatingShelfWindow::Impl {
             if (cb.release_to_current) cb.release_to_current();
             break;
         case HitKind::ReleaseMenu: {
-            POINT anchor{static_cast<LONG>(hit.rc.right), static_cast<LONG>(hit.rc.bottom)};
-            ClientToScreen(h, &anchor);
+            const RECT anchor = ScreenRect(h, hit.rc);
             if (cb.open_release_menu) cb.open_release_menu(anchor);
             break;
         }
@@ -1524,6 +1594,7 @@ struct FloatingShelfWindow::Impl {
         hover_id = 0;
         fan_spread = 0.0f;
         ShowWindow(hwnd, SW_HIDE);
+        dialog_glass::Reset(hwnd);
         compositor.HibernateHiddenSurface();
     }
 
@@ -1536,10 +1607,7 @@ struct FloatingShelfWindow::Impl {
                 drop_target->Release();
                 drop_target = nullptr;
             }
-            if (edit && orig_edit_proc) {
-                SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig_edit_proc));
-                orig_edit_proc = nullptr;
-            }
+            if (edit) RemoveWindowSubclass(edit, EditSubclassProc, kEditId);
             DestroyWindow(hwnd);
             hwnd = nullptr;
             edit = nullptr;
@@ -1564,8 +1632,14 @@ void FloatingShelfWindow::SetCallbacks(FloatingShelfCallbacks cb) {
     impl_->cb = std::move(cb);
 }
 
-void FloatingShelfWindow::SetAppearance(bool dark, WindowEffect effect, D2D1_COLOR_F accent, bool view_grid) {
-    const bool changed = (impl_->dark != dark || impl_->effect != effect);
+void FloatingShelfWindow::SetAppearance(bool dark, WindowEffect effect, D2D1_COLOR_F accent, bool view_grid,
+                                        int transparency, HWND glass_owner, WindowGlassSettings glass) {
+    glass.Normalize();
+    const bool changed = impl_->dark != dark || impl_->effect != effect || impl_->glass_settings != glass ||
+                         impl_->glass_owner != glass_owner;
+    impl_->glass_owner = glass_owner;
+    impl_->glass_settings = glass;
+    impl_->transparency = transparency;
     impl_->dark = dark;
     impl_->effect = effect;
     impl_->accent = accent;

@@ -1,5 +1,6 @@
 #include "app_internal.h"
 #include "../ops/clipboard.h"
+#include "../ops/portable_transfer_policy.h"
 #include "../ui/quick_preview_command.h"
 #include "../fs/cloud_state.h"
 #include "cloud_download.h"
@@ -154,6 +155,7 @@ ui::QuickPreviewOptions QuickPreviewOptionsFromPrefs(const app::AppPrefs& prefs)
     options.volume_percent = std::clamp(prefs.preview_volume_percent, 0, 100);
     options.muted = prefs.preview_muted;
     options.immersive = prefs.preview_immersive;
+    options.filmstrip_collapsed = prefs.preview_filmstrip_collapsed;
     return options;
 }
 
@@ -173,6 +175,7 @@ static void SaveQuickPreviewOptions(AppState& s, ui::QuickPreviewWindow& preview
     prefs.preview_loop = app::NormalizePreviewLoop(options.loop);
     prefs.preview_key_hint_left = std::clamp(options.key_hint_left, 0, 3);
     prefs.preview_immersive = options.immersive;
+    prefs.preview_filmstrip_collapsed = options.filmstrip_collapsed;
     prefs.Save();
     InvalidateRect(s.hwnd, nullptr, FALSE);   // Settings may be showing these
 }
@@ -368,6 +371,13 @@ void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewWindow& preview,
         case ui::QuickPreviewAction::Open: OpenPath(s, target.path); break;
         case ui::QuickPreviewAction::Copy:
         case ui::QuickPreviewAction::Cut:
+            if (ops::PortableTransferEndpoint(target.path)) {
+                // A child preview has no selection-backed PIDL. Never publish
+                // its virtual name as a local path or cut an unrelated row.
+                s.notification_toast.Show(s.hwnd, l10n::Get(l10n::StringId::Copy),
+                    l10n::Get(l10n::StringId::ThisFileOperationIsNotSupported), false);
+                break;
+            }
             CollectPathsToTray(s, {target.path}, action == ui::QuickPreviewAction::Cut);
             break;
         case ui::QuickPreviewAction::CopyPath:
@@ -428,7 +438,7 @@ void HandleQuickPreviewCommand(AppState& s, ui::QuickPreviewWindow& preview,
         if (!preview.embedded() && !(target.attrs & FILE_ATTRIBUTE_DIRECTORY)) preview.Close();
         OpenSelected(s);
         break;
-    case ui::QuickPreviewAction::Cut: CollectToTray(s, true); break;
+    case ui::QuickPreviewAction::Cut: DispatchMenuCommand(s, app::CmdCut); break;
     case ui::QuickPreviewAction::Copy: CollectToTray(s, false); break;
     case ui::QuickPreviewAction::CopyPath: CopySelectedPath(s); break;
     case ui::QuickPreviewAction::ToggleStar:

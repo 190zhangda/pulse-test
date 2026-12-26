@@ -1,9 +1,11 @@
 ﻿#include "../common/volume_path.h"
+#include "../common/preview_file_release.h"
 // Keep MF header feature gates consistent with the Windows 8.1 app target.
 // The project NTDDI value is newer than WINVER in current Windows SDK headers.
 #undef NTDDI_VERSION
 #define NTDDI_VERSION 0x06030000
 #include "video_preview.h"
+#include "../common/transport_preview.h"
 #include "preview_resource_budget.h"
 #include "../common/runtime_log.h"
 #include "../common/path_utils.h"
@@ -189,13 +191,18 @@ struct VideoPreview::Shared {
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
     std::wstring path;
+    std::atomic<bool> mutation_stop{false};
+    std::atomic<bool> detached{false};
     std::promise<void> released;
     std::shared_future<void> release_done = released.get_future().share();
     std::atomic<bool> repaint{true};
     HWND child = nullptr;
     bool card = false;        // set before the player thread starts (Open)
+    bool forward_pointer = false;
     bool playing = true;
     bool seek_pending = false;
+    bool seek_scrub = false;
+    bool seek_keep_decode_size = false;
     double seek_fraction = 0;
     unsigned steps = 0;
     bool audio_dirty = true;  // volume / mute / rate to apply on the player thread
@@ -236,29 +243,62 @@ std::wstring LowerExtension(const std::wstring& path) {
     return ext;
 }
 
-// ".ts" is both MPEG transport stream and TypeScript. A transport stream
-// repeats the 0x47 sync byte every 188 bytes (192 with a BDAV timecode);
-// anything else is source text. The last answer is cached because playback
-// and paint code ask about the same item repeatedly.
-bool TransportStream(const std::wstring& path) {
-    static thread_local std::wstring cached_path;
-    static thread_local bool cached = false;
-    if (path == cached_path) return cached;
-    unsigned char head[4 + 192 + 1]{};
-    DWORD got = 0;
+// AV1 from the file header, without Media Foundation (whose probe costs
+// seconds on a cold start): Matroska / WebM name the codec "V_AV1" in their
+// track header; MP4 / MOV carry an 'av01' sample entry with its 'av1C' box in
+// the moov box (found by walking the top-level boxes, so a moov kept at the
+// end is read too). Offline placeholders are not read (no download).
+constexpr GUID kAv1VideoSubtype{0x31305641, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+bool SniffAv1(const std::wstring& path) {
+    const std::wstring ext = LowerExtension(path);
+    const bool matroska = ext == L".mkv" || ext == L".webm";
+    const bool iso = ext == L".mp4" || ext == L".m4v" || ext == L".mov";
+    if (!matroska && !iso) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_OFFLINE | 0x00400000u | 0x00040000u))) return false;
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        if (!ReadFile(file, head, sizeof(head), &got, nullptr)) got = 0;
-        CloseHandle(file);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    const auto read_at = [&](LONGLONG at, DWORD bytes) {
+        std::string out(bytes, '\0');
+        LARGE_INTEGER pos{};
+        pos.QuadPart = at;
+        DWORD got = 0;
+        if (!SetFilePointerEx(file, pos, nullptr, FILE_BEGIN) || !ReadFile(file, out.data(), bytes, &got, nullptr)) got = 0;
+        out.resize(got);
+        return out;
+    };
+    bool found = false;
+    if (matroska) {
+        found = read_at(0, 256 * 1024).find("V_AV1") != std::string::npos;
+    } else {
+        LONGLONG at = 0;
+        for (int boxes = 0; boxes < 64 && at + 8 <= size.QuadPart; ++boxes) {
+            const std::string header = read_at(at, 16);
+            if (header.size() < 8) break;
+            const auto byte = [&](size_t i) { return static_cast<uint64_t>(static_cast<unsigned char>(header[i])); };
+            uint64_t box = (byte(0) << 24) | (byte(1) << 16) | (byte(2) << 8) | byte(3);
+            if (box == 1 && header.size() >= 16) {
+                box = 0;
+                for (size_t i = 8; i < 16; ++i) box = (box << 8) | byte(i);
+            } else if (box == 0) {
+                box = static_cast<uint64_t>(size.QuadPart - at);
+            }
+            if (box < 8) break;
+            if (header.compare(4, 4, "moov") == 0) {
+                const std::string moov = read_at(at, static_cast<DWORD>((std::min<uint64_t>)(box, 2u * 1024 * 1024)));
+                found = moov.find("av01") != std::string::npos && moov.find("av1C") != std::string::npos;
+                break;
+            }
+            at += static_cast<LONGLONG>(box);
+        }
     }
-    const bool plain = got > 188 && head[0] == 0x47 && head[188] == 0x47;
-    const bool bdav = got > 196 && head[4] == 0x47 && head[196] == 0x47;
-    // An unreadable file keeps the media route (offline placeholders, locks).
-    cached = file == INVALID_HANDLE_VALUE || plain || bdav;
-    cached_path = path;
-    return cached;
+    CloseHandle(file);
+    return found;
 }
+
 } // namespace
 
 bool VideoPreview::IsAudio(const std::wstring& path) {
@@ -267,9 +307,9 @@ bool VideoPreview::IsAudio(const std::wstring& path) {
         (ffmpeg::IsAudioExtension(ext) && MediaPackPlayable());
 }
 
-bool VideoPreview::Supports(const std::wstring& path) {
+bool VideoPreview::Supports(const std::wstring& path, bool confirmed_transport) {
     const std::wstring ext = LowerExtension(path);
-    if (ext == L".ts" && !TransportStream(path)) return false;
+    if (!confirmed_transport && preview::IsAmbiguousTransportPath(ext)) return false;
     return preview::IsVideoExtension(ext) || preview::IsAudioExtension(ext) ||
         ((ffmpeg::IsVideoExtension(ext) || ffmpeg::IsAudioExtension(ext)) && MediaPackPlayable());
 }
@@ -300,7 +340,15 @@ LRESULT CALLBACK VideoPreview::VideoProc(HWND hwnd, UINT message, WPARAM wparam,
         EndPaint(hwnd, &paint);
         return 0;
     }
-    case WM_LBUTTONDOWN: SetFocus(parent); return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        const bool forward = holder && (*holder)->forward_pointer && !(*holder)->stop.load();
+        POINT point{static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))};
+        if (forward) MapWindowPoints(hwnd, parent, &point, 1);
+        SetFocus(parent);
+        if (forward && IsWindow(parent)) SendMessageW(parent, message, wparam, MAKELPARAM(point.x, point.y));
+        return 0;
+    }
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
     case WM_CONTEXTMENU:
@@ -311,7 +359,7 @@ LRESULT CALLBACK VideoPreview::VideoProc(HWND hwnd, UINT message, WPARAM wparam,
 }
 
 void VideoPreview::Open(HWND owner, const std::wstring& path, bool card, bool autoplay,
-                        float volume, bool muted) {
+                        float volume, bool muted, bool forward_pointer) {
     Reset();
     auto lease = VideoWorkerBudget().TryAcquire();
     if (!lease) {
@@ -339,6 +387,7 @@ void VideoPreview::Open(HWND owner, const std::wstring& path, bool card, bool au
     state_->path = path;
     state_->child = child_;
     state_->card = card;
+    state_->forward_pointer = forward_pointer && !card;
     state_->playing = autoplay;
     state_->snapshot.volume = std::clamp(volume, 0.0f, 1.0f);
     state_->snapshot.muted = card || muted;
@@ -358,7 +407,7 @@ void VideoPreview::Open(HWND owner, const std::wstring& path, bool card, bool au
 
 void VideoPreview::Reset() {
     std::erase_if(retired_, [](const auto& weak) { return weak.expired(); });
-    if (state_) { state_->stop.store(true); state_->Wake(); retired_.push_back(state_); }
+    if (state_) { state_->detached = true; state_->stop.store(true); state_->Wake(); retired_.push_back(state_); }
     if (child_) {
         ShowWindow(child_, SW_HIDE);
         // Retire the render target only after MFPlay has released it. The child
@@ -425,24 +474,73 @@ VideoPreview::State VideoPreview::Snapshot() const {
     std::lock_guard lock(state_->mutex);
     return state_->snapshot;
 }
-void VideoPreview::Play(bool playing) {
+void VideoPreview::ToggleFromUser() {
     if (!state_) return;
+    bool next = false;
+    {
+        std::lock_guard lock(state_->mutex);
+        if (!state_->snapshot.ready || FAILED(state_->snapshot.error)) return;
+        // A second click may arrive before the worker has confirmed the first.
+        next = !(state_->snapshot.ffmpeg ? state_->playing : state_->snapshot.playing);
+    }
+    PlayFromUser(next);
+}
+void VideoPreview::PlayFromUser(bool playing) {
+    const auto prior = state_;
+    if (!prior || !prior->mutation_stop.load()) { Play(playing); return; }
+    if (!playing || !prior->finished.load() || !IsWindow(child_)) return;
+    // The same name may now refer to a different object. Do not carry any
+    // old track selection, seek target or queued commands across the reopen.
+    const auto old = Snapshot();
+    const bool laid_out = layout_valid_, visible = layout_visible_;
+    const auto bounds = layout_bounds_;
+    const int radius = region_radius_;
+    Open(GetParent(child_), prior->path, prior->card, true, old.volume, old.muted, prior->forward_pointer);
+    if (laid_out) Layout(bounds, visible, radius);
+}
+void VideoPreview::Play(bool playing) {
+    if (!state_ || state_->mutation_stop.load()) return;
     struct Notify { Shared* state; ~Notify() { state->Wake(); } } notify{state_.get()};
     std::lock_guard lock(state_->mutex);
     state_->playing = playing;
-    state_->snapshot.playing = playing;
+    // Confirm FFmpeg pause/resume together with the actual position on the worker.
+    if (!state_->snapshot.ffmpeg) state_->snapshot.playing = playing;
     state_->steps = 0;
     state_->snapshot.control_error = S_OK;
     if (playing && state_->snapshot.ended) {
+        state_->seek_scrub = false;
+        state_->seek_keep_decode_size = true;
         state_->seek_fraction = 0;
         state_->seek_pending = true;
     }
 }
-void VideoPreview::Seek(double fraction) {
+void VideoPreview::RestartAtEnd() {
+    if (!state_ || state_->mutation_stop.load()) return;
+    {
+        std::lock_guard lock(state_->mutex);
+        const auto& snapshot = state_->snapshot;
+        if (!snapshot.ready || !snapshot.ended || !snapshot.can_seek || snapshot.duration <= 0 ||
+            snapshot.busy || FAILED(snapshot.error) || FAILED(snapshot.control_error) ||
+            state_->playing || state_->seek_pending) return;
+        // Queue one restart transaction. Separate seek and play wakeups can
+        // restart twice if the decoder observes the seek before play arrives.
+        state_->playing = true;
+        state_->seek_fraction = 0;
+        state_->seek_scrub = false;
+        state_->seek_keep_decode_size = true;
+        state_->seek_pending = true;
+        state_->steps = 0;
+    }
+    state_->Wake();
+}
+void VideoPreview::Seek(double fraction, bool scrubbing) {
     if (!state_) return;
     struct Notify { Shared* state; ~Notify() { state->Wake(); } } notify{state_.get()};
     std::lock_guard lock(state_->mutex);
     if (!state_->snapshot.can_seek || state_->snapshot.duration <= 0) return;
+    if (!std::isfinite(fraction)) return;
+    state_->seek_scrub = scrubbing;
+    state_->seek_keep_decode_size = false;
     state_->seek_fraction = std::clamp(fraction, 0.0, 1.0);
     state_->seek_pending = true;
     state_->steps = 0;
@@ -499,7 +597,7 @@ void VideoPreview::SelectSubtitleTrack(int id) {
 }
 
 void VideoPreview::Step() {
-    if (!state_) return;
+    if (!state_ || state_->mutation_stop.load()) return;
     struct Notify { Shared* state; ~Notify() { state->Wake(); } } notify{state_.get()};
     std::lock_guard lock(state_->mutex);
     if (!state_->snapshot.ready || state_->snapshot.ended) return;
@@ -512,6 +610,15 @@ void VideoPreview::Step() {
 #ifdef PULSE_VIDEO_PREVIEW_TESTING
 void (*g_video_preview_open_for_test)() = nullptr;
 #endif
+
+void VideoPreview::WarmPack() {
+    // Starts the pack's ffmpeg.exe once in the background (at idle after
+    // startup and after the pack installs), so an antivirus scan of a new
+    // ffmpeg.exe is not waited out by the first video.
+    const std::wstring ffmpeg = packs::PackToolPath(packs::PackId::Media, L"ffmpeg.exe");
+    bool known = false;
+    if (!ffmpeg.empty()) FfmpegSubtitleFilters(ffmpeg, nullptr, true, &known);
+}
 
 bool VideoPreview::PackFirst(const std::wstring& ext, bool missing_decoder, bool subtype_known, const GUID& video_subtype) {
     // MPEG program streams: Media Foundation runs the clock and the audio but
@@ -537,10 +644,17 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
             {
                 std::lock_guard lock(state->mutex);
                 state->snapshot.opening = false;
+                if (state->mutation_stop.load()) {
+                    // Retain the final picture, but never report that a retired
+                    // worker is still playing or seek into a replaced file.
+                    state->playing = state->snapshot.playing = false;
+                    state->snapshot.busy = state->snapshot.ended = false;
+                    state->snapshot.can_seek = state->snapshot.can_select_audio = state->snapshot.can_select_subtitle = false;
+                }
             }
             state->finished.store(true);
             state->released.set_value();
-            if (state->stop.load())
+            if (state->stop.load() && (!state->mutation_stop.load() || state->detached.load()))
                 PostMessageW(state->child, kRetireVideo, 0, reinterpret_cast<LPARAM>(state.get()));
         }
     } finish{state};
@@ -566,7 +680,30 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
     };
     if (FAILED(com)) { fail(com); return; }
     NativeProbe probe;
-    if (!IsAudio(path) && !state->stop.load()) {
+    const std::wstring ext = LowerExtension(path);
+    const bool mf_format = NativeExtension(ext);
+    // The FFmpeg preview pack takes over what Media Foundation cannot play:
+    // containers it does not know, and videos without an installed decoder.
+    const std::wstring pack_ffmpeg = packs::PackToolPath(packs::PackId::Media, L"ffmpeg.exe");
+    // AV1 (read from the header): MFPlay cannot play it even with the Store
+    // extension, so the pack plays it, or the card offers the pack at once.
+    const bool av1 = !IsAudio(path) && !state->stop.load() && SniffAv1(path);
+    if (av1) {
+        probe.result = S_OK;
+        probe.subtype = kAv1VideoSubtype;
+        probe.subtype_known = true;
+        diagnostics::runtime::Event("playback_av1_sniff", {{"session", state->session}, {"pack", !pack_ffmpeg.empty()}});
+        if (pack_ffmpeg.empty()) {
+            const CodecInfo codec = DescribeCodec(kAv1VideoSubtype);
+            std::lock_guard lock(state->mutex);
+            state->snapshot.missing_decoder = true;
+            state->snapshot.opening = false;  // the card shows now; the sound may still play below
+            state->snapshot.codec = codec.short_name;
+            state->snapshot.codec_name = codec.name;
+            state->snapshot.store_id = codec.store;
+        }
+    } else if ((mf_format || pack_ffmpeg.empty()) && !IsAudio(path) && !state->stop.load()) {
+        // A pack-only container never reaches MFPlay; avoid opening it in a source reader first.
         const ULONGLONG probe_started = GetTickCount64();
         CodecInfo codec;
         const bool missing = MissingVideoDecoder(pulse::path::StripExtendedPathPrefix(path), codec, probe);
@@ -586,21 +723,21 @@ void VideoPreview::Run(std::shared_ptr<Shared> state, std::wstring path) {
             {"decoders", probe.decoders}, {"missing_decoder", missing}},
             FAILED(probe.result) ? diagnostics::runtime::Level::Warning : diagnostics::runtime::Level::Info);
     }
-    // The FFmpeg preview pack takes over what Media Foundation cannot play:
-    // containers it does not know, and videos without an installed decoder.
-    const std::wstring pack_ffmpeg = packs::PackToolPath(packs::PackId::Media, L"ffmpeg.exe");
+    // Subtitle support of the pack: the cached answer only. The first start of
+    // ffmpeg.exe can wait many seconds on an antivirus scan; that is taken in
+    // the background (WarmPack), never before the first picture.
     const ULONGLONG capability_start = GetTickCount64();
-    const bool subtitles_available = !pack_ffmpeg.empty() && FfmpegSubtitleFilters(pack_ffmpeg, &state->stop);
+    bool subtitles_known = false;
+    const bool subtitles_available = !pack_ffmpeg.empty() &&
+        FfmpegSubtitleFilters(pack_ffmpeg, &state->stop, true, &subtitles_known);
     if (!pack_ffmpeg.empty()) diagnostics::runtime::Event("playback_pack_capability", {{"session", state->session},
-        {"subtitle_filters", subtitles_available}, {"elapsed_ms", GetTickCount64() - capability_start},
-        {"cancelled", state->stop.load()}});
+        {"subtitle_filters", subtitles_available}, {"known", subtitles_known},
+        {"elapsed_ms", GetTickCount64() - capability_start}, {"cancelled", state->stop.load()}});
     {
         std::lock_guard lock(state->mutex);
         state->snapshot.ffmpeg_subtitles_available = subtitles_available;
         state->snapshot.ffmpeg_available = !pack_ffmpeg.empty();
     }
-    const std::wstring ext = LowerExtension(path);
-    const bool mf_format = NativeExtension(ext);
     const bool pack_first = PackFirst(ext, state->snapshot.missing_decoder, probe.subtype_known, probe.subtype);
     if (!pack_ffmpeg.empty() && !state->stop.load() && (!mf_format || pack_first)) {
         diagnostics::runtime::Event("playback_backend", {{"session", state->session}, {"backend", 2},
@@ -953,6 +1090,13 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
         state->snapshot.ready = false;
         state->snapshot.playing = false;
     }
+    const auto interrupt = [state] {
+        state->mutation_stop = true;
+        state->stop = true;
+        state->Wake();
+    };
+    const auto input = preview_file::Register(path, interrupt, state->release_done);
+    if (!input) { interrupt(); return true; }
     FfmpegMediaInfo info;
     const std::wstring media_path = pulse::path::StripExtendedPathPrefix(path);
     const ULONGLONG probe_start = GetTickCount64();
@@ -1051,12 +1195,14 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
     uint32_t stepped = 0;
     SIZE grown_box{};
     ULONGLONG grown_since = 0;
+    bool drag_frame = false;
     ULONGLONG last_frame_at = GetTickCount64(), last_stall_at = last_frame_at;
     bool logged_frame = false;
     while (!state->stop.load()) {
-        bool want_play = false, seek = false, step = false, dirty = false;
+        bool want_play = false, seek = false, step = false, dirty = false, scrubbing = false;
         double fraction = 0;
         float wanted_rate = rate;
+        bool keep_decode_size = false;
         bool tracks_dirty = false;
         int wanted_audio = 0, wanted_subtitle = -1;
         {
@@ -1069,6 +1215,9 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
             if (state->seek_pending) {
                 seek = true;
                 fraction = state->seek_fraction;
+                scrubbing = state->seek_scrub;
+                keep_decode_size = state->seek_keep_decode_size;
+                state->seek_keep_decode_size = false;
                 state->seek_pending = false;
             }
             if (state->steps && !want_play) {
@@ -1085,7 +1234,7 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
         }
         if (tracks_dirty && player.SelectTracks((std::max)(0, wanted_audio), wanted_subtitle)) {
             const int64_t position = player.Position();
-            const bool started = player.Start(position, rate, box(), want_play);
+            const bool started = player.Start(position, rate, box(), want_play, drag_frame);
             diagnostics::runtime::Event("playback_track", {{"session", state->session}, {"backend", 2},
                 {"audio", static_cast<uint32_t>(wanted_audio)}, {"subtitle", static_cast<uint32_t>(wanted_subtitle)}, {"ok", started}},
                 started ? diagnostics::runtime::Level::Info : diagnostics::runtime::Level::Warning);
@@ -1101,16 +1250,21 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
             player.SetVolume(volume, muted);
             if (std::fabs(wanted_rate - rate) > 0.001f) {
                 rate = wanted_rate;
-                if (!ended) player.Start(player.Position(), rate, player.frame_size(), want_play);
+                if (!ended) player.Start(player.Position(), rate, player.frame_size(), want_play, drag_frame);
             }
         }
         if (seek && info.duration > 0) {
             // Stay clear of the very end, where some files decode no frame.
             const int64_t last = info.duration - (std::min)(info.duration / 2, int64_t{5'000'000});
+            drag_frame = scrubbing && info.video && !want_play;
             player.Start((std::min)(last, static_cast<int64_t>(fraction * static_cast<double>(info.duration))),
-                         rate, box(), want_play);
+                         rate, box(), want_play, drag_frame, keep_decode_size);
             ended = false;
             stepped = 0;
+        } else if (drag_frame && (want_play || step)) {
+            // Resume/step can race capture loss: restore both streams even without a final mouse-up seek.
+            drag_frame = false;
+            player.Start(player.Position(), rate, box(), want_play);
         } else if (want_play != player.playing() && !ended) {
             player.SetPlaying(want_play);
         }
@@ -1132,7 +1286,7 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
                     grown_box = now_box;
                     grown_since = GetTickCount64();
                 } else if (GetTickCount64() - grown_since > 400) {
-                    player.Start(player.Position(), rate, now_box, want_play);
+                    player.Start(player.Position(), rate, now_box, want_play, drag_frame);
                     grown_box = {};
                 }
             } else {
@@ -1148,12 +1302,14 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
             }
             {
                 std::lock_guard lock(state->mutex);
-                state->frame = std::move(frame);
-                ++state->frame_serial;
+                if (!state->seek_pending) {
+                    state->frame = std::move(frame);
+                    ++state->frame_serial;
+                }
             }
             InvalidateRect(GetParent(state->child), nullptr, FALSE);
         }
-        if (!ended && player.Ended()) {
+        if (!drag_frame && !ended && player.Ended()) {
             ended = true;
             std::lock_guard lock(state->mutex);
             state->playing = false;
@@ -1171,7 +1327,7 @@ bool VideoPreview::RunFfmpeg(const std::shared_ptr<Shared>& state, const std::ws
             auto& s = state->snapshot;
             s.ready = !failed;
             s.opening = false;
-            s.playing = state->playing && !ended;
+            s.playing = player.playing() && !ended;
             s.ended = ended;
             s.busy = false;
             s.position = ended ? info.duration : player.Position();
